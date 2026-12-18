@@ -1,0 +1,22 @@
+# Madds backend
+
+One Node 24 package with two independently started HTTP APIs. Keep madds-backend, madds-pr and madds-client as siblings. Install dependencies once in this folder with npm ci on a fresh checkout.
+
+| Portal | Local website | API process | Start both from the indicated frontend folder |
+|---|---|---|---|
+| Socials | http://127.0.0.1:5190 | src/pr/server.mjs on 5200 | madds-pr/Start-PR-Desk.cmd |
+| Client | http://127.0.0.1:5191 | src/client/server.mjs on 5201 | madds-client/Start-Madds-Client.cmd |
+
+Run npm run start:pr or npm run start:client here for just one API. Run npm start separately in the corresponding frontend folder. Each frontend serves public files and proxies requests to its own BACKEND_URL. PR forwards cookies, origin, portal and activity headers. Client forwards only report and management requests plus public Firebase config.
+
+The local launcher reads only Firebase settings and admin lists from the ignored .env here. It forces loopback, uses data/local/desk.sqlite and excludes external write credentials, database URLs and scheduled jobs. Both APIs share that local database. The old madds-pr/data folder remains untouched. Local users and assignments are independent of production. Google sign-in still uses the configured Firebase project. Keep .env private.
+
+## Tests
+
+Run npm test here and in each frontend directory. Run npm run test:isolation here with all three folders present. This uses temporary SQLite, mock Firebase and ephemeral ports. It checks PR sessions and Client management across API outages and a PR restart.
+
+## Before hosting
+
+The existing frontend render.yaml files describe the old deployment. Do not deploy this local split using those settings. Plan separate services and service-specific releases for each API. Configure explicit PR_ORIGIN, each frontend BACKEND_URL, Firebase settings and admin allowlists. Preserve the frontend URLs and point the APIs at a staging database first. Direct src entry points can access real services via environment variables. Review existing startup schema changes and migrate once under controlled conditions. Use a single owner for RUN_INSTAGRAM_SYNC and RUN_PROOF_JOBS before enabling scheduled tasks. Test backups, database failover, health checks and rollback before a production cutover.
+
+Check /health on each API and run a separate login check through each portal. A healthy database does not prove the browser origin is accepted. Independent processes isolate crashes, but shared database, identity service, host failures and simultaneous releases can still affect both.
