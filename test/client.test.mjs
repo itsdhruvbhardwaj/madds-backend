@@ -1,0 +1,103 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {studio} from '../test-support/studio.mjs';
+import {clientReports,workbook,dayAt} from '../src/client/client.mjs';
+import ExcelJS from 'exceljs';
+
+test('verified client admin manages reports without membership in the Socials admin list',async t=>{
+ const {api,close,db,today}=await studio({clientAuth:true});
+
+ t.after(close);
+ function request(sub,action,data={},path='client-management'){
+  const claims={sub,aud:'mock',iss:'https://securetoken.google.com/mock',firebase:{sign_in_provider:'google.com'}};
+  const idToken='mock.'+Buffer.from(JSON.stringify(claims)).toString('base64url')+'.mock';
+  return api(2,path,{idToken,action,...data});
+ }
+ for(const sub of ['admin','client','riya'])assert.equal((await request(sub,'list')).status,403);
+ assert.deepEqual((await (await request('manager','list')).json()).links,[]);
+ assert.equal((await request('manager','addGlobal',{handle:'@Example'})).status,200);
+ assert.equal((await request('manager','addGlobal',{handle:'example'})).status,400);
+ assert.equal((await request('manager','addGlobal',{handle:'second'})).status,200);
+ const save={handle:'example',day:today,followers:55,views:100,likes:5,comments:3};
+ assert.equal((await request('manager','save',{...save,likes:-5})).status,400);
+ assert.equal((await request('manager','save',save)).status,200);
+ assert.equal((await request('client','list',{},'client-report')).status,403);
+ const viewer={email:'client@example.com',handle:'example'};
+ assert.equal((await request('manager','save',{...save,handle:'second',views:888})).status,200);
+ assert.equal((await request('manager','grant',viewer)).status,200);
+ assert.equal((await request('client','grant',{...viewer,handle:'second'})).status,403);
+ const report=await (await request('client','list',{},'client-report')).json();
+ assert.deepEqual(report.pages,['example']);
+ assert.deepEqual(report.daily.map(d=>d.views),[100]);
+ assert.equal((await request('client','list',{handle:'second',excel:true},'client-report')).status,403);
+ assert.equal((await request('manager','grant',{...viewer,handle:'second'})).status,200);
+ assert.deepEqual((await (await request('client','list',{},'client-report')).json()).pages,['example','second']);
+ assert.equal((await request('manager','revoke',viewer)).status,200);
+ assert.deepEqual((await (await request('client','list',{},'client-report')).json()).pages,['second']);
+ assert.equal((await request('manager','removeGlobal',{handle:'second'})).status,200);
+ assert.equal((await request('client','list',{},'client-report')).status,403);
+});
+
+test('existing reports migrate once and survive Socials deletion',async t=>{
+ const db=new DatabaseSync(':memory:');
+ t.after(()=>db.close());
+ db.exec(`CREATE TABLE campaigns(id INTEGER PRIMARY KEY,title TEXT,start_date TEXT,end_date TEXT);
+ INSERT INTO campaigns VALUES(7,'Old',NULL,NULL),(8,'Other',NULL,NULL);
+ CREATE TABLE client_access(campaign INTEGER REFERENCES campaigns(id) ON DELETE CASCADE,email TEXT);
+ INSERT INTO client_access VALUES(7,'old@example.com');
+ CREATE TABLE client_daily(campaign INTEGER,handle TEXT,day TEXT,followers INTEGER,views INTEGER,likes INTEGER,comments INTEGER,source TEXT,updated TEXT);
+ INSERT INTO client_daily VALUES(8,'example','${dayAt()}',12,99,5,6,'Manual','2025-01-01');
+ INSERT INTO client_daily VALUES(7,'example','${dayAt()}',12,34,5,6,'Manual','2026-01-01');`);
+ const adapter={exec:s=>db.exec(s)};
+ for(const method of ['get','run','all'])adapter[method]=(s,...args)=>db.prepare(s)[method](...args);
+ await clientReports(adapter);
+ db.exec('DELETE FROM campaigns WHERE id=7');
+ const {admin,report}=await clientReports(adapter);
+ const dashboard=await admin({action:'list'});
+ assert.deepEqual(dashboard.links[0].previous,['old@example.com']);
+ assert.equal(dashboard.rows.length,1);
+ assert.equal(dashboard.rows[0].views,34);
+ await assert.rejects(report('old@example.com',{}),{status:403});
+ await admin({action:'grant',handle:'example',email:'old@example.com'});
+ assert.equal((await report('old@example.com',{})).daily[0].views,34);
+});
+
+test('Instagram sync, date selection, page isolation, XLSX and revocation',async t=>{
+ const db=new DatabaseSync(':memory:');
+ t.after(()=>db.close());
+ db.exec("CREATE TABLE campaigns(id INTEGER PRIMARY KEY,title TEXT,start_date TEXT,end_date TEXT); INSERT INTO campaigns VALUES(1,'First',NULL,NULL),(2,'Private',NULL,NULL)");
+ const adapter={exec:s=>db.exec(s)};
+ for(const method of ['get','run','all'])adapter[method]=(s,...args)=>db.prepare(s)[method](...args);
+ const mock=async url=>Response.json(url.endsWith('followers_count')?{id:'123',username:'page',profile_picture_url:'https://cdn.example/avatar.jpg',followers_count:600}:url.includes('/media?')?{data:[{id:'9',media_product_type:'REELS',permalink:'https://www.instagram.com/reel/test/',timestamp:new Date().toISOString(),like_count:2,comments_count:1}]}:url.includes('/9/insights')?{data:[{values:[{value:80}]}]}:{data:['views','likes','comments'].map(name=>({name,total_value:{value:10}}))});
+ const {admin,report,refresh}=await clientReports(adapter,[{campaign:1,token:'secret',handle:'page'}],mock);
+ const email='test@example.com';
+ await admin({handle:"page",email,action:'grant'});
+ await refresh();await refresh();
+ const settings=await admin({campaign:1,action:'list'});
+ assert.equal(settings.links[0].status,'Synced');
+ assert.equal(JSON.stringify(settings).includes('secret'),false);
+ const data=await report(email,{});
+ assert.deepEqual(data.photos,{page:'https://cdn.example/avatar.jpg'});
+ assert.equal(settings.links[0].photo,data.photos.page);
+ await admin({action:'addGlobal',handle:'private'});
+ db.exec("INSERT INTO page_photos VALUES('private','https://cdn.example/private.jpg')");
+ assert.deepEqual((await report(email,{})).photos,data.photos);
+ assert.equal(data.daily.length,7);
+ assert.equal(data.daily[0].followers,600);
+ assert.equal(data.daily[1].followers,null);
+ assert.equal(data.reels[0].views,80);
+ assert.equal((await report(email,{from:dayAt()})).daily.length,1);
+ assert.equal(JSON.stringify(data).includes('secret'),false);
+ const book=new ExcelJS.Workbook();
+ await book.xlsx.load(await workbook(data));
+ assert.equal(book.worksheets[0].rowCount,8);
+ db.prepare("INSERT INTO page_daily VALUES('page',?,NULL,1,2,3,'Instagram','today')").run(dayAt(-400));
+ const overall=await report(email,{overall:true});
+ assert.equal(overall.from,dayAt(-400));
+ assert.equal(overall.daily.length,8);
+ await assert.rejects(report(email,{overall:true,handle:"other"}),{status:403});
+ await assert.rejects(report(email,{handle:"other"}),{status:403});
+ await admin({handle:"page",email,action:'revoke'});
+ await assert.rejects(report(email,{}),{status:403});
+});

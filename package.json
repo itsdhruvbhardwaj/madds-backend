@@ -1,0 +1,22 @@
+{
+  "name": "madds-backend",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "start:pr": "node local.mjs pr",
+    "start:client": "node local.mjs client",
+    "test": "node --test",
+    "test:isolation": "node --test integration/isolation.mjs"
+  },
+  "dependencies": {
+    "@tesseract.js-data/eng": "1.0.0",
+    "@tesseract.js-data/hin": "1.0.0",
+    "exceljs": "^4.4.0",
+    "pg": "^8.23.1",
+    "sharp": "0.34.5",
+    "tesseract.js": "7.0.0"
+  }
+}
