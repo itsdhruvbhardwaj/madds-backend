@@ -3,13 +3,14 @@ import {createCipheriv,createDecipheriv,randomBytes} from 'node:crypto';
 const day=86400000;
 function fail(message,status=400){throw Object.assign(Error(message),{status})}
 
-export async function instagram(db,fetcher=fetch,env=process.env){
+export async function instagram(db,fetcher=fetch,env=process.env,migrate=true){
  const {get,run,exec,transaction}=db;
  const {IG_APP_ID:client_id,IG_APP_SECRET:client_secret,IG_REDIRECT_URI:redirect_uri}=env;
  const key=Buffer.from(env.IG_TOKEN_KEY||'','base64');
  const config=env.IG_CONFIG_ID;
  const graph='https://graph.facebook.com/'+(env.IG_VERSION||'v24.0');
  const ready=(!config||/^\d+$/.test(config))&&!!(client_id&&client_secret&&key.length===32&&/^https:\/\/[^/?#]+\/admin$/.test(redirect_uri));
+ if(migrate){
  await exec(`
  CREATE TABLE IF NOT EXISTS ig_pending(
  state TEXT PRIMARY KEY, campaign INTEGER REFERENCES client_projects(id) ON DELETE CASCADE,
@@ -33,6 +34,7 @@ export async function instagram(db,fetcher=fetch,env=process.env){
  }
 
 
+ }
  function encrypt(token,aad){
   const iv=randomBytes(12);
   const cipher=createCipheriv('aes-256-gcm',key,iv);

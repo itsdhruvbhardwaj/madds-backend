@@ -12,12 +12,13 @@ function validDay(day){
  return /^\d{4}-\d\d-\d\d$/.test(day)&&Number.isFinite(Date.parse(day))&&new Date(day).toISOString().startsWith(day);
 }
 
-export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env){
+export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env,migrate=true){
  const {exec,run,all,get}=db;
  // One-time copy. Reporting rows must survive deletion of the original Socials campaign.
  const exists=async name=>!!await get(db.postgres?
   'SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name=?':
   "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",name);
+ if(migrate){
  const firstRun=!await exists('client_projects');
  const dailySchema=`CREATE TABLE IF NOT EXISTS report_daily(
  campaign INTEGER REFERENCES client_projects(id) ON DELETE CASCADE, handle TEXT, day TEXT,
@@ -68,7 +69,9 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
    INSERT INTO report_daily SELECT * FROM report_daily_previous;
    DROP TABLE report_daily_previous;`);
  }
- const ig=await instagram(db,fetcher,env);
+ }
+ const ig=await instagram(db,fetcher,env,migrate);
+ if(migrate){
  // Copy project history once. A previous grant never implies access to a whole account.
  if(!await exists('page_daily')){
   await exec(`CREATE TABLE page_daily(handle TEXT,day TEXT,followers BIGINT,views BIGINT,likes BIGINT,comments BIGINT,
@@ -84,6 +87,7 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
  }
  await exec('CREATE TABLE IF NOT EXISTS page_photos(handle TEXT PRIMARY KEY REFERENCES ig_library(handle) ON DELETE CASCADE,photo TEXT NOT NULL)');
  for(const account of accounts)await run('INSERT INTO ig_library(handle) VALUES(?) ON CONFLICT DO NOTHING',account.handle);
+ }
  async function pages(){
   const rows=await all('SELECT handle,account_id,status,checked,photo FROM ig_library LEFT JOIN page_sync USING(handle) LEFT JOIN page_photos USING(handle) ORDER BY handle');
   return rows.map(({handle,account_id,status,checked,photo})=>({handle,status,checked,photo,oauth:!!account_id,

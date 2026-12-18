@@ -31,11 +31,11 @@ test('separate API failures leave the other portal operational',async t=>{
   rmSync(dir,{recursive:true,force:true,maxRetries:5});
  });
  const pr=await address(),client=await address(),p=await address(),c=await address();
- async function launch(script,url,backend){
+ async function launch(script,url,backend,mode={}){
   const child=spawn(process.execPath,backend?[script]:['--import','./integration/firebase-stub.mjs',script],{cwd:new URL('../',import.meta.url),windowsHide:true,
    stdio:['ignore','ignore','inherit'],env:{SystemRoot:process.env.SystemRoot,PORT:new URL(url).port,
     PR_ORIGIN:p,PR_ADMIN_EMAILS:'test@example.com',PR_DATA_DIR:dir,BACKEND_URL:backend||'',FIREBASE_PROJECT_ID:'mock',FIREBASE_APP_ID:'mock',
-    FIREBASE_API_KEY:'mock',FIREBASE_AUTH_DOMAIN:'mock.firebaseapp.com'}});
+    ...mode,FIREBASE_API_KEY:'mock',FIREBASE_AUTH_DOMAIN:'mock.firebaseapp.com'}});
   running.add(child);
   for(let n=0;n<150;n++){
    if(child.exitCode!==null)throw Error(script+' exited');
@@ -67,10 +67,18 @@ test('separate API failures leave the other portal operational',async t=>{
  assert.equal((await post(p+'/api/login')).status,502);
  assert.equal((await post(c+'/api/client-report')).status,400);
  assert.equal((await fetch(client+'/health')).status,200);
- await launch('src/pr/server.mjs',pr);
+ const restarted=await launch('src/pr/server.mjs',pr);
  await stop(clientApi);
  assert.equal((await state()).status,200);
  assert.equal((await post(c+'/api/client-report')).status,502);
  assert.equal((await fetch(p+'/health')).status,200);
  assert.equal((await post(p+'/api/login')).status,400);
+ await stop(restarted);
+ for(const [service,address,path] of [['pr',pr,'login'],['client',client,'client-management']]){
+  const probe=await launch('src/'+service+'/server.mjs',address,null,{READ_ONLY_MODE:'true',RUN_MIGRATIONS:'true',RUN_PROOF_JOBS:'true',RUN_INSTAGRAM_SYNC:'true'});
+  assert.deepEqual(await (await fetch(address+'/health')).json(),{ok:true,service,readOnly:true});
+  assert.equal((await post(address+'/api/'+path)).status,503);
+  assert.equal((await fetch(address+'/api/state')).status,503);
+  await stop(probe);
+ }
 });

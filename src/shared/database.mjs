@@ -1,3 +1,4 @@
+import {readOnly} from './mode.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdirSync } from 'node:fs';
 import { resolve, join } from 'node:path';
@@ -9,7 +10,7 @@ export async function openDatabase() {
  let sqlite, pool;
  if (connectionString) {
   const { Pool } = await import('pg');
-  pool = new Pool({ connectionString, max: 5, connectionTimeoutMillis: 10000, statement_timeout: 10000 });
+  pool = new Pool({ connectionString, max: readOnly?1:5, connectionTimeoutMillis: 10000, statement_timeout: 10000 });
   pool.on('error',error=>console.error('PostgreSQL idle connection error:',error.code ?? error.name));
  } else {
   const directory = process.env.PR_DATA_DIR
@@ -20,12 +21,26 @@ export async function openDatabase() {
   sqlite = new DatabaseSync(join(directory,'desk.sqlite'));
   sqlite.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
  }
+ if(readOnly && sqlite)sqlite.exec('PRAGMA query_only=ON');
  async function query(sql,args) {
+  if(readOnly){
+   const client=await pool.connect();
+   try{
+    await client.query('BEGIN READ ONLY');
+    const result=await client.query(sql,args);
+    await client.query('ROLLBACK');
+    return result;
+   }catch(error){
+    await client.query('ROLLBACK').catch(()=>{});
+    throw error;
+   }finally{client.release();}
+  }
   let index=0;
   return (context.getStore() ?? pool).query(sql.replace(/\?/g,()=>'$'+ ++index),args);
  }
  let writes=Promise.resolve();
  async function transaction(work) {
+  if(readOnly)throw Error('Read-only verification mode');
   if(sqlite){
    const execute=async ()=>{
     sqlite.exec('BEGIN IMMEDIATE');

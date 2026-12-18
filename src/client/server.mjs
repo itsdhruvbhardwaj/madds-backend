@@ -2,14 +2,17 @@ import {fail,field,googleIdentity,body,json,firebase,configured} from '../shared
 import {openDatabase} from '../shared/database.mjs';
 import { createServer } from 'node:http';
 const port = Number(process.env.PORT || 5201);
-const hosted = process.env.RENDER === 'true';
+import {hosted,readOnly,migrate,verificationOnly} from '../shared/mode.mjs';
 let ready=false;
 const started=Date.now();
 function startup(stage){
  console.log('[startup] '+stage+' ('+(Date.now()-started)+'ms)');
 }
 const server=createServer((req,res)=>{
- if(ready)return handleRequest(req,res);
+ if(ready){
+  if(verificationOnly(req,res,'client'))return;
+  return handleRequest(req,res);
+ }
  res.writeHead(503,{'Content-Type':'application/json','Cache-Control':'no-store','Retry-After':'5'});
  res.end('{"ok":false,"error":"Service starting"}');
 });
@@ -28,8 +31,9 @@ if(hosted && (!configured || !db.postgres))throw Error('Client hosting requires 
 const temporaryPreview=false;
 import {clientReports,workbook} from './client.mjs';
 startup('Initializing client reports');
-const reports=await db.transaction(()=>clientReports(db,JSON.parse(process.env.IG_ACCOUNTS||'[]')));
-if(process.env.RUN_INSTAGRAM_SYNC==='true' && (process.env.IG_ACCOUNTS||process.env.IG_TOKEN_KEY)){
+const loadReports=()=>clientReports(db,JSON.parse(process.env.IG_ACCOUNTS||'[]'),fetch,process.env,migrate);
+const reports=migrate?await db.transaction(loadReports):await loadReports();
+if(!readOnly && process.env.RUN_INSTAGRAM_SYNC==='true' && (process.env.IG_ACCOUNTS||process.env.IG_TOKEN_KEY)){
  const sync=()=>reports.refresh().catch(()=>console.warn('Instagram sync unavailable'));
  void sync();
  setInterval(sync,6*3600000).unref();
@@ -61,7 +65,7 @@ const handleRequest = (async (req,res) => {
   if (req.method === 'GET' && path === '/health') {
    // The public workspace picker can wait for readiness without sending credentials.
    res.setHeader('Access-Control-Allow-Origin','*');
-   try {await get('SELECT 1');return json(res,200,{ok:true});}
+   try {await get('SELECT 1');return json(res,200,readOnly?{ok:true,service:'client',readOnly:true}:{ok:true});}
    catch{return json(res,503,{ok:false});}
   }
   fail('Not found.',404);
@@ -70,7 +74,8 @@ const handleRequest = (async (req,res) => {
   json(res,error.status ?? 500,{error:error.status ? error.message : 'Something went wrong. Try again.'});
  }
 });
-await get('SELECT 1');
+await get('SELECT handle,account_id,status,photo FROM ig_library LEFT JOIN page_sync USING(handle) LEFT JOIN page_photos USING(handle) LIMIT 0');
+await get('SELECT page_access.email,page_daily.day FROM page_access,page_daily LIMIT 0');
 ready=true;
 startup('Database ready');
 console.log('Client API listening on '+port);

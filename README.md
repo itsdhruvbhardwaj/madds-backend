@@ -20,3 +20,9 @@ Run npm test here and in each frontend directory. Run npm run test:isolation her
 The existing frontend render.yaml files describe the old deployment. Do not deploy this local split using those settings. Plan separate services and service-specific releases for each API. Configure explicit PR_ORIGIN, each frontend BACKEND_URL, Firebase settings and admin allowlists. Preserve the frontend URLs and point the APIs at a staging database first. Direct src entry points can access real services via environment variables. Review existing startup schema changes and migrate once under controlled conditions. Use a single owner for RUN_INSTAGRAM_SYNC and RUN_PROOF_JOBS before enabling scheduled tasks. Test backups, database failover, health checks and rollback before a production cutover.
 
 Check /health on each API and run a separate login check through each portal. A healthy database does not prove the browser origin is accepted. Independent processes isolate crashes, but shared database, identity service, host failures and simultaneous releases can still affect both.
+
+## Hosted verification mode
+
+On Render the default READ_ONLY_MODE=true allows only GET /health and GET /api/firebase-config. A startup probe checks required tables and columns. PostgreSQL queries run in read-only transactions. User traffic, migrations and jobs are blocked. Configure DATABASE_URL and Firebase for both, and PR_ADMIN_EMAILS and PR_ORIGIN for PR. Use node src/pr/server.mjs and node src/client/server.mjs directly.
+
+READ_ONLY_MODE=false is a deliberate activation step after verification. RUN_MIGRATIONS defaults to false on Render even after activation. Only enable migrations during a planned migration. Keep RUN_INSTAGRAM_SYNC and RUN_PROOF_JOBS disabled while legacy instances own those jobs.
