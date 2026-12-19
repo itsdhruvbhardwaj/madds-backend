@@ -1,6 +1,6 @@
 import {instagram} from './instagram.mjs';
 import ExcelJS from 'exceljs';
-import {reelGains} from './reel-gains.mjs';
+import {reelGains,selectReels} from './reel-gains.mjs';
 
 const dayMs=86400000;
 export const dayAt=(offset=0)=>new Date(Date.now()+19800000+offset*dayMs).toISOString().slice(0,10);
@@ -96,21 +96,24 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
    handle TEXT NOT NULL,media TEXT NOT NULL,recorded_at TEXT NOT NULL,views BIGINT,likes BIGINT,comments BIGINT,
    PRIMARY KEY(handle,media,recorded_at));
    CREATE INDEX IF NOT EXISTS reel_readings_period ON reel_readings(handle,recorded_at);
-   CREATE TABLE IF NOT EXISTS client_directory(email TEXT PRIMARY KEY,name TEXT NOT NULL);`);
+   CREATE TABLE IF NOT EXISTS client_directory(email TEXT PRIMARY KEY,name TEXT NOT NULL);
+   CREATE TABLE IF NOT EXISTS reel_publication(handle TEXT NOT NULL,media TEXT NOT NULL,published_at TEXT NOT NULL,PRIMARY KEY(handle,media));`);
   if(seed)for(const row of await all('SELECT * FROM page_media')){
    if(Number.isFinite(Date.parse(row.updated)))await run('INSERT INTO reel_readings VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING',
     row.handle,row.media,new Date(row.updated).toISOString(),row.views,row.likes,row.comments);
   }
   await exec('INSERT INTO client_directory(email,name) SELECT DISTINCT email,email FROM page_access WHERE 1=1 ON CONFLICT(email) DO NOTHING');
  }
- async function gains(handles,from,to){
-  if(!handles.length)return {reels:[],gainDays:[]};
+ async function gains(handles,from,to,reelScope='all',reelKey=''){
+  if(!['all','latest','latest5','specific'].includes(reelScope)||typeof reelKey!=='string'||reelKey.length>512)reject('Invalid reel filter.');
+  if(!handles.length)return {reels:[],gainDays:[],reelOptions:[],reelScope,reelKey:'',unranked:[]};
   const scope='handle IN ('+handles.map(()=>'?').join(',')+')';
   const start=new Date(Date.parse(from+'T00:00:00+05:30')).toISOString();
   const end=new Date(Date.parse(to+'T00:00:00+05:30')+dayMs).toISOString();
-  const media=await all('SELECT handle,media,day,link FROM page_media WHERE '+scope+' AND day<=? ORDER BY day DESC,handle,media',...handles,to);
+  const media=await all('SELECT handle,media,day,link,published_at FROM page_media LEFT JOIN reel_publication USING(handle,media) WHERE '+scope,...handles);
+  const selection=selectReels(media,to,reelScope,reelKey);
   const snapshots=await all('SELECT * FROM reel_readings WHERE '+scope+' AND recorded_at>=? AND recorded_at<? ORDER BY recorded_at',...handles,start,end);
-  return reelGains(media,snapshots,from,to);
+  return {...reelGains(selection.media,snapshots,from,to),reelOptions:selection.options,reelScope,reelKey:selection.selected,unranked:selection.unranked};
  }
  async function pages(){
   const rows=await all('SELECT handle,account_id,status,checked,photo FROM ig_library LEFT JOIN page_sync USING(handle) LEFT JOIN page_photos USING(handle) ORDER BY handle');
@@ -213,6 +216,7 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
      day=excluded.day,link=excluded.link,views=excluded.views,likes=excluded.likes,comments=excluded.comments,updated=excluded.updated
      WHERE excluded.views IS NOT NULL AND excluded.likes IS NOT NULL AND excluded.comments IS NOT NULL`,
      handle,item.id,day,item.permalink,views,likes,comments,recordedAt);
+    await run('INSERT INTO reel_publication VALUES(?,?,?) ON CONFLICT(handle,media) DO UPDATE SET published_at=excluded.published_at',handle,item.id,new Date(item.timestamp).toISOString());
     if([views,likes,comments].some(value=>value!=null))await run('INSERT INTO reel_readings VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING',handle,item.id,recordedAt,views,likes,comments);
    }
    if(!page.paging?.next)break;
@@ -315,13 +319,13 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
    from=first?.first_day||to;
   }
   if(!validDay(from)||!validDay(to)||from>to||to>dayAt())reject('Choose a valid date range ending today or earlier.');
-  const activity=await gains(links.map(page=>page.handle),from,to);
+  const activity=await gains(links.map(page=>page.handle),from,to,metrics.reelScope,metrics.reelKey);
   return {instagramReady:ig.ready,links,today:dayAt(),
    clients,from,to,...activity,
    rows:await all('SELECT d.* FROM page_daily d JOIN ig_library USING(handle) ORDER BY day DESC,handle'),
   };
  }
- async function report(email,{handle='',overall=false,from=dayAt(-6),to=dayAt()}){
+ async function report(email,{handle='',overall=false,from=dayAt(-6),to=dayAt(),reelScope='all',reelKey=''}){
   const available=(await all('SELECT handle FROM page_access WHERE email=? ORDER BY handle',email)).map(p=>p.handle);
   if(!available.length||typeof handle!=='string'||(handle&&!available.includes(handle)))reject('Ask your administrator for page access.',403);
   const scope=' JOIN page_access USING(handle) WHERE email=?'+(handle?' AND handle=?':'');
@@ -339,7 +343,7 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
   const photos=Object.fromEntries((await all('SELECT handle,photo FROM page_photos'+scope,...args)).map(r=>[r.handle,r.photo]));
   const sync=await all('SELECT handle,status,checked FROM page_sync'+scope,...args);
   const scopedPages=handle?[handle]:available;
-  const activity=await gains(scopedPages,from,to);
+  const activity=await gains(scopedPages,from,to,reelScope,reelKey);
   return {photos,sync,available,handle,from,to,overall:overall===true,pages:scopedPages,today:dayAt(),daily:await read('page_daily','day,handle,followers,views,likes,comments,source,updated'),...activity};
  }
  return {admin,report,refresh,instagramAction};
@@ -349,7 +353,7 @@ export async function workbook(report){
  const book=new ExcelJS.Workbook();
  for(const [name,rows,keys] of [
   ['Account Insights',report.daily,['day','handle','followers','views','likes','comments','source','updated']],
-  ['Reel gains',report.reels,['day','handle','link','views','likes','comments','baseline','updated','coverage']]
+  ['Reel gains',report.reels,['day','handle','link','views','likes','comments','baseline','updated','coverage','published_at']]
  ]){
   const sheet=book.addWorksheet(name);
   sheet.columns=keys.map(key=>({key,header:key,width:key==='link'?55:24}));
@@ -359,7 +363,8 @@ export async function workbook(report){
  const summary=book.addWorksheet('Reel totals');
  summary.columns=['handle','reels','views','likes','comments','incomplete reels'].map(key=>({key,header:key,width:25}));
  summary.getRow(1).font={bold:true};
- const grouped=new Map((report.pages||[]).map(handle=>[handle,[]]));
+ const selectedPage=report.reelOptions?.find(row=>row.key===report.reelKey)?.handle;
+ const grouped=new Map((report.pages||[]).filter(handle=>report.reelScope!=='specific'||handle===selectedPage).map(handle=>[handle,[]]));
  for(const reel of report.reels){
   if(!grouped.has(reel.handle))grouped.set(reel.handle,[]);
   grouped.get(reel.handle).push(reel);
@@ -374,5 +379,7 @@ export async function workbook(report){
  grand.font={bold:true};
  summary.addRow(['Net gains observed between readings inside the selected period. Older reels need two valid readings.']);
  summary.addRow(['Missing metrics are blank and excluded. Account Insights uses a separate metric scope.']);
+ summary.addRow(['Reel scope',report.reelScope||'all']);
+ if(report.unranked?.length)summary.addRow(['Publication time unavailable for '+report.unranked.join(', ')]);
  return book.xlsx.writeBuffer();
 }

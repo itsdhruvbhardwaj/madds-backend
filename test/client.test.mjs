@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {studio} from '../test-support/studio.mjs';
 import {clientReports,workbook,dayAt} from '../src/client/client.mjs';
-import {reelGains} from '../src/client/reel-gains.mjs';
+import {reelGains,selectReels} from '../src/client/reel-gains.mjs';
 import ExcelJS from 'exceljs';
 
 test('verified client admin manages reports without membership in the Socials admin list',async t=>{
@@ -62,6 +62,19 @@ test('period gains count older reels only between readings inside the IST date r
  const result=reelGains(media,samples,'2026-12-19','2026-12-19');
  assert.deepEqual(result.reels.map(r=>r.views),[300,100,null]);
  assert.deepEqual(result.gainDays,[{day:'2026-12-19',views:400,likes:0,comments:0}]);
+});
+
+test('latest reel scope uses publication time per page as of the selected end date',()=>{
+ const media=Array.from({length:6},(_,index)=>({handle:'fan',media:String(index),day:'2026-12-19',published_at:'2026-12-19T0'+index+':00:00Z'}));
+ media.push({handle:'other',media:'other',day:'2026-12-18',published_at:'2026-12-18T03:00:00Z'});
+ media.push({handle:'fan',media:'future',day:'2026-12-20',published_at:'2026-12-20T00:00:00Z'});
+ const latest=selectReels(media,'2026-12-19','latest');
+ assert.deepEqual(latest.media.map(row=>row.media),['5','other']);
+ assert.deepEqual(selectReels(media,'2026-12-19','latest5').media.map(row=>row.media),['5','4','3','2','1','other']);
+ const key=latest.options.find(row=>row.media==='2').key;
+ assert.deepEqual(selectReels(media,'2026-12-19','specific',key).media.map(row=>row.media),['2']);
+ media[0].published_at=null;
+ assert.deepEqual(selectReels(media,'2026-12-19','latest').unranked,['fan']);
 });
 
 test('existing reports migrate once and survive Socials deletion',async t=>{
@@ -154,6 +167,13 @@ test('reel sync paginates, deduplicates and preserves honest totals for export',
  const data=await report('test@example.com',{});
  assert.equal(data.reels.length,3);
  assert.equal(data.reels.reduce((n,r)=>n+Number(r.views??0),0),1500);
+ const specific=await report('test@example.com',{reelScope:'specific',reelKey:data.reelOptions.find(row=>row.media==='9').key});
+ assert.equal(specific.reels.length,1);
+ assert.equal(specific.reels[0].views,1172);
+ assert.equal(specific.gainDays.reduce((sum,row)=>sum+(row.views??0),0),1172);
+ const latest=await report('test@example.com',{reelScope:'latest'});
+ assert.equal(latest.reels.length,1);
+ assert.equal((await admin({action:'list',reelScope:'specific',reelKey:specific.reelKey})).reels[0].media,'9');
  assert.equal(data.reels.find(r=>r.link.endsWith('/11/')).views,null);
  assert.ok(data.sync[0].status.includes('Reel metrics incomplete'));
  assert.equal((await admin({action:'list'})).reels.length,3);
