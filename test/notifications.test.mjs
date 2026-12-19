@@ -26,6 +26,23 @@ test('assignment inboxes, opening receipts and announcements enforce access',asy
  await call(2,'notifications',general,403);await call(1,'notifications',general);await call(1,'notifications',general);
  assert.equal((await call(3,'notifications')).items.filter(item=>item.kind==='general').length,1);
  assert.equal((await call(2,'notifications')).items.filter(item=>item.kind==='general').length,0);
+ const targeted={...general,batch:randomUUID(),audience:'all',destination:'task',taskType:'post',task:a.items[0].post_task};
+ const sent=await call(1,'notifications',targeted);
+ assert.equal(sent.recipients,2);
+ const taskNotice=(await call(3,'notifications')).items.find(item=>item.destination==='task');
+ assert.equal(taskNotice.post_task,b.items[0].post_task);
+ assert.equal(taskNotice.project,10);
+ assert.equal((await call(3,'notifications',{action:'read',id:taskNotice.id})).destination,'task');
+ assert.equal((await call(1,'notifications',targeted)).recipients,2);
+ const submission={...general,batch:randomUUID(),audience:'all',destination:'submissions',project:20};
+ const result=await call(1,'notifications',submission);
+ assert.deepEqual(result,{ok:true,recipients:1,skipped:1});
+ assert.ok((await call(2,'notifications')).items.some(item=>item.destination==='submissions'&&item.project===20));
+ assert.ok(!(await call(3,'notifications')).items.some(item=>item.destination==='submissions'));
+ await call(1,'notifications',{...general,batch:randomUUID(),destination:'https://example.com'},400);
+ const home=await call(1,'notifications',{...general,batch:randomUUID(),destination:'home'});
+ assert.equal(home.recipients,1);
+ assert.ok((await call(3,'notifications')).items.some(item=>item.destination==='home'));
  await call(1,'notifications',{action:'remind',batch:randomUUID(),type:'post',task:a.items[0].post_task});
  assert.equal((await call(3,'notifications')).items.filter(item=>item.kind==='reminder').length,1);
  assert.equal((await call(2,'notifications')).items.filter(item=>item.kind==='reminder').length,0);
@@ -35,11 +52,12 @@ test('assignment inboxes, opening receipts and announcements enforce access',asy
 
 test('queued pushes retain a stable key, send once, and remove expired subscriptions',async t=>{
  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
- db.exec(`PRAGMA foreign_keys=ON; CREATE TABLE users(id INTEGER PRIMARY KEY,role TEXT,active INTEGER,name TEXT); INSERT INTO users VALUES(2,'team',1,'Riya'); CREATE TABLE tasks(id INTEGER PRIMARY KEY); CREATE TABLE engagement_tasks(id INTEGER PRIMARY KEY);`);
+ db.exec(`PRAGMA foreign_keys=ON; CREATE TABLE users(id INTEGER PRIMARY KEY,role TEXT,active INTEGER,name TEXT); INSERT INTO users VALUES(2,'team',1,'Riya'); CREATE TABLE tasks(id INTEGER PRIMARY KEY,urgent_deadline TEXT); CREATE TABLE engagement_tasks(id INTEGER PRIMARY KEY,urgent_deadline TEXT); INSERT INTO tasks VALUES(1,NULL); INSERT INTO engagement_tasks VALUES(2,'2026-12-19T23:00');`);
  const adapter={exec:s=>db.exec(s),transaction:async work=>work()};
  for(const method of ['get','all','run'])adapter[method]=(s,...args)=>db.prepare(s)[method](...args);
  let sent=0,expired=false;
- const send=async(sub,payload,options)=>{assert.equal(sub.endpoint,'https://fcm.googleapis.com/wp/test');assert.ok(JSON.parse(payload).id);assert.ok(options.vapidDetails.publicKey);sent++;if(expired)throw Object.assign(Error('Gone'),{statusCode:410});};
+ const payloads=[];
+ const send=async(sub,payload,options)=>{assert.equal(sub.endpoint,'https://fcm.googleapis.com/wp/test');const data=JSON.parse(payload);assert.ok(data.id);payloads.push(data);assert.ok(options.vapidDetails.publicKey);sent++;if(expired)throw Object.assign(Error('Gone'),{statusCode:410});};
  const service=await notifications(adapter,'https://socials.maddsofficial.com',{send});
  const key=(await service.inbox({id:2})).publicKey;
  assert.equal((await (await notifications(adapter,'https://socials.maddsofficial.com',{send})).inbox({id:2})).publicKey,key);
@@ -48,6 +66,12 @@ test('queued pushes retain a stable key, send once, and remove expired subscript
  await service.register({id:2},{device,permission:'granted',subscription:{endpoint:'https://fcm.googleapis.com/wp/test',keys}});
  await service.enqueue(2,'general','Test','One push');await service.drain();await service.drain();assert.equal(sent,1);
  assert.equal(db.prepare('SELECT status FROM pr_push_delivery').get().status,'accepted');
- expired=true;await service.enqueue(2,'general','Test','Expired endpoint');await service.drain();assert.equal(sent,2);
+ assert.deepEqual([payloads[0].kind,payloads[0].urgent],['general',false]);
+ await service.enqueue(2,'assigned','Regular task','Test',{type:'link',task:1});
+ await service.enqueue(2,'assigned','Urgent task','Test',{type:'post',task:2});
+ await service.drain();
+ assert.deepEqual([payloads.find(row=>row.title==='Regular task').kind,payloads.find(row=>row.title==='Regular task').urgent],['assigned',false]);
+ assert.deepEqual([payloads.find(row=>row.title==='Urgent task').kind,payloads.find(row=>row.title==='Urgent task').urgent],['assigned',true]);
+ expired=true;await service.enqueue(2,'general','Test','Expired endpoint');await service.drain();assert.equal(sent,4);
  assert.equal(db.prepare('SELECT endpoint FROM pr_push_devices').get().endpoint,null);
 });

@@ -1094,10 +1094,12 @@ const handleRequest = (async (req,res) => {
      const current=await findSessionUser();
      if(!current)fail('Your session ended. Sign in again.',401);
      if(admin){
-      if(data.action==='general')await notices.general(data);
+      let announcement;
+      if(data.action==='general')announcement=await notices.general(data);
       else if(data.action==='remind')await notices.remindUnopened(data);
       else fail('Invalid notification action.',403);
       await run('UPDATE workspace_revision SET version=version+1 WHERE slot=1');
+      return {ok:true,...announcement};
      }else if(['general','remind'].includes(data.action))fail('Admin access required.',403);
      else if(data.action==='register')await notices.register(current,data);
      else if(data.action==='read')return {...await notices.markRead(current,data.id),unread:await notices.unread(current.id)};
