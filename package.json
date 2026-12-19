@@ -17,6 +17,7 @@
     "exceljs": "^4.4.0",
     "pg": "^8.23.1",
     "sharp": "0.34.5",
-    "tesseract.js": "7.0.0"
+    "tesseract.js": "7.0.0",
+    "web-push": "^4.0.0"
   }
 }

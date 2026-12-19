@@ -1,0 +1,53 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
+import {studio} from '../test-support/studio.mjs';
+import {notifications} from '../src/pr/notifications.mjs';
+const assignment={campaign:10,title:'New reel',portal:'Instagram',targetUrl:'https://www.instagram.com/p/example/',submissionLimit:1,commentsPerId:1,members:[2,3],expiryMode:'hours',expiryHours:'25'};
+
+test('assignment inboxes, opening receipts and announcements enforce access',async t=>{
+ const {api,db,close}=await studio();t.after(close);
+ const call=async(user,path,data,status=200)=>{const response=await api(user,path,data);const value=await response.json();assert.equal(response.status,status,value.error);return value;};
+ await call(1,'engagementTask',assignment);
+ const a=await call(2,'notifications'),b=await call(3,'notifications');
+ assert.equal(a.unread,1);assert.equal(b.unread,1);
+ assert.equal(a.items[0].kind,'assigned');assert.notEqual(a.items[0].post_task,b.items[0].post_task);
+ await call(2,'notifications',{action:'open',type:'post',task:b.items[0].post_task},404);
+ await call(2,'notifications',{action:'read',id:b.items[0].id},404);
+ await call(2,'notifications',{action:'open',type:'post',task:a.items[0].post_task});
+ const opened=(await call(1,'notifications?type=post&task='+a.items[0].post_task)).receipts;
+ assert.ok(opened.find(row=>row.member===2).opened);assert.equal(opened.find(row=>row.member===3).opened,null);
+ assert.equal((await call(2,'notifications')).unread,0);
+ const device=randomUUID();await call(2,'notifications',{action:'register',device,permission:'denied'});
+ assert.equal(Number((await call(1,'notifications')).members.find(row=>row.id===2).enabled),0);
+ assert.ok((await call(1,'notifications')).members.find(row=>row.id===2).checked);
+ const general={action:'general',batch:randomUUID(),title:'Team update',message:'Please check your assignments',audience:'members',members:[3]};
+ await call(2,'notifications',general,403);await call(1,'notifications',general);await call(1,'notifications',general);
+ assert.equal((await call(3,'notifications')).items.filter(item=>item.kind==='general').length,1);
+ assert.equal((await call(2,'notifications')).items.filter(item=>item.kind==='general').length,0);
+ await call(1,'notifications',{action:'remind',batch:randomUUID(),type:'post',task:a.items[0].post_task});
+ assert.equal((await call(3,'notifications')).items.filter(item=>item.kind==='reminder').length,1);
+ assert.equal((await call(2,'notifications')).items.filter(item=>item.kind==='reminder').length,0);
+ await call(1,'memberAccess',{member:2,active:false});
+ assert.equal(db.prepare('SELECT COUNT(*) AS n FROM pr_push_devices WHERE member=2').get().n,0);
+});
+
+test('queued pushes retain a stable key, send once, and remove expired subscriptions',async t=>{
+ const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+ db.exec(`PRAGMA foreign_keys=ON; CREATE TABLE users(id INTEGER PRIMARY KEY,role TEXT,active INTEGER,name TEXT); INSERT INTO users VALUES(2,'team',1,'Riya'); CREATE TABLE tasks(id INTEGER PRIMARY KEY); CREATE TABLE engagement_tasks(id INTEGER PRIMARY KEY);`);
+ const adapter={exec:s=>db.exec(s),transaction:async work=>work()};
+ for(const method of ['get','all','run'])adapter[method]=(s,...args)=>db.prepare(s)[method](...args);
+ let sent=0,expired=false;
+ const send=async(sub,payload,options)=>{assert.equal(sub.endpoint,'https://fcm.googleapis.com/wp/test');assert.ok(JSON.parse(payload).id);assert.ok(options.vapidDetails.publicKey);sent++;if(expired)throw Object.assign(Error('Gone'),{statusCode:410});};
+ const service=await notifications(adapter,'https://socials.maddsofficial.com',{send});
+ const key=(await service.inbox({id:2})).publicKey;
+ assert.equal((await (await notifications(adapter,'https://socials.maddsofficial.com',{send})).inbox({id:2})).publicKey,key);
+ const device=randomUUID(),keys={p256dh:Buffer.alloc(65,1).toString('base64url'),auth:Buffer.alloc(16,2).toString('base64url')};
+ await assert.rejects(service.register({id:2},{device,permission:'granted',subscription:{endpoint:'https://127.0.0.1/private',keys}}),{status:400});
+ await service.register({id:2},{device,permission:'granted',subscription:{endpoint:'https://fcm.googleapis.com/wp/test',keys}});
+ await service.enqueue(2,'general','Test','One push');await service.drain();await service.drain();assert.equal(sent,1);
+ assert.equal(db.prepare('SELECT status FROM pr_push_delivery').get().status,'accepted');
+ expired=true;await service.enqueue(2,'general','Test','Expired endpoint');await service.drain();assert.equal(sent,2);
+ assert.equal(db.prepare('SELECT endpoint FROM pr_push_devices').get().endpoint,null);
+});

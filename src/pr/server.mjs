@@ -11,6 +11,7 @@ import { accountKey, commentOptions, commentIdentity, commentLimit, checkLimitCh
 import { readProfile, saveProfile, memberTaskStats } from './member-profile.mjs';
 import { mailSchema, mailHistory, sendTeamMail } from './team-mail.mjs';
 import { cleanRemovedMembers, deleteMember } from './member-removal.mjs';
+import { notifications } from './notifications.mjs';
 
 const port = Number(process.env.PORT || process.env.PR_PORT || 5200);
 import {hosted,readOnly,migrate,verificationOnly} from '../shared/mode.mjs';
@@ -157,6 +158,7 @@ await db.transaction(async()=>{
 });
 }
 const dayMs = 86400000;
+const notices=readOnly?null:await db.transaction(()=>notifications(db,origin.startsWith('https:')?origin:'https://socials.maddsofficial.com'));
 const sessionIdle=7*dayMs, sessionLifetime=30*dayMs;
 const indiaOffset = 330*60000;
 const sqlTime = ms=>new Date(ms).toISOString().slice(0,19).replace('T',' ');
@@ -564,13 +566,21 @@ async function saveEngagementTask(data,taskKey=null,urgent=false){
  const values=[title,instructions.trim(),portal,targetUrl,endDate,submissionMode,submissionLimit,commentsPerId,deadline,startDate,endDate,taskPay,window?.expires_at??null];
  if(previous){
   for(const row of assignments){
-   if(!selected.has(row.member))await run('DELETE FROM engagement_tasks WHERE id=?',row.id);
+   if(!selected.has(row.member)){
+    await notices.taskEvent('post',row.id,'cancelled','Task assignment removed');
+    await run('DELETE FROM engagement_tasks WHERE id=?',row.id);
+   }
    selected.delete(row.member);
   }
   await run('UPDATE engagement_tasks SET title=?,instructions=?,portal=?,target_url=?,due=?,submission_mode=?,submission_limit=?,comments_per_id=?,urgent_deadline=?,start_date=?,end_date=?,pay_paise=?,expires_at=? WHERE campaign=? AND task_key=? AND deleted=0',...values,project,key);
+  const changed=['title','instructions','portal','target_url','due','submission_mode','submission_limit','comments_per_id','urgent_deadline','start_date','end_date','pay_paise','expires_at'].some((column,index)=>String(previous[column]??'')!==String(values[index]??''));
+  if(changed)for(const row of assignments){
+   if(await get('SELECT id FROM engagement_tasks WHERE id=?',row.id))await notices.taskEvent('post',row.id,'updated','Task updated');
+  }
  }
  for(const member of selected){
-  await run('INSERT INTO engagement_tasks(campaign,task_key,member,title,instructions,portal,target_url,due,submission_mode,submission_limit,comments_per_id,urgent_deadline,start_date,end_date,pay_paise,expires_at,task_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',project,key,member,...values,previous?.task_state??'Active');
+  const inserted=await get('INSERT INTO engagement_tasks(campaign,task_key,member,title,instructions,portal,target_url,due,submission_mode,submission_limit,comments_per_id,urgent_deadline,start_date,end_date,pay_paise,expires_at,task_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id',project,key,member,...values,previous?.task_state??'Active');
+  await notices.taskEvent('post',inserted.id,'assigned','New task assigned');
  }
  return {taskKey:key};
 }
@@ -670,7 +680,10 @@ const mutations = {
   if(!member)fail('Team member unavailable.',404);
   if(data.active&&!member.email)fail('Link a Google email before restoring access.',409);
   await run('UPDATE users SET active=? WHERE id=?',Number(data.active),member.id);
-  if(!data.active)await run('DELETE FROM oauth_sessions WHERE "user"=?',member.id);
+  if(!data.active){
+   await run('DELETE FROM oauth_sessions WHERE "user"=?',member.id);
+   await run('DELETE FROM pr_push_devices WHERE member=?',member.id);
+  }
  },
  deleteMember(data){
   return deleteMember(db,data);
@@ -749,6 +762,7 @@ const mutations = {
   if(!['Active','Paused'].includes(from)||!(to==='Stopped'||to===(from==='Active'?'Paused':'Active')))fail('Invalid task state change.');
   const result=await run('UPDATE engagement_tasks SET task_state=? WHERE campaign=? AND task_key=? AND deleted=0 AND task_state=?',to,project,key,from);
   if(!result.changes)fail('The task changed. Refresh the project and try again.',409);
+  for(const row of await all('SELECT id FROM engagement_tasks WHERE campaign=? AND task_key=? AND deleted=0',project,key))await notices.taskEvent('post',row.id,'updated','Task '+(to==='Active'?'resumed':to.toLowerCase()));
   return {taskKey:key};
  },
  async deleteEngagementTask(data){
@@ -758,6 +772,7 @@ const mutations = {
   // Keep proof records and their original task details for reviews, exports and salary.
   const result=await run('UPDATE engagement_tasks SET deleted=1 WHERE campaign=? AND task_key=? AND deleted=0',project,key);
   if(!result.changes)fail('This task is no longer available. Refresh the project.',404);
+  for(const row of await all('SELECT id FROM engagement_tasks WHERE campaign=? AND task_key=? AND deleted=1',project,key))await notices.taskEvent('post',row.id,'cancelled','Task cancelled');
   return {taskKey:key};
  },
  async submitEngagement(data,user){
@@ -806,6 +821,7 @@ const mutations = {
   await reviseApproval(submission.member,submission.status,data.status,submission.approved_month,awarded);
   await run('UPDATE engagement_submissions SET status=?,feedback=?,approved_month=?,awarded_paise=? WHERE id=?',data.status,feedback,data.status==='Approved'?(submission.approved_month||indiaDay().slice(0,7)):null,data.status==='Approved'?awarded:null,submission.id);
   const latest=await get('UPDATE engagement_tasks SET status=(SELECT status FROM engagement_submissions WHERE task=? ORDER BY id DESC LIMIT 1) WHERE id=? RETURNING status',submission.task,submission.task);
+  await notices.taskEvent('post',submission.task,'review','Submission '+data.status.toLowerCase());
   return {ok:true,review:{id:submission.id,task:submission.task,status:data.status,feedback,taskStatus:latest.status}};
  }, async deleteProject(data){
   const id=Number(data.campaign);
@@ -866,7 +882,8 @@ const mutations = {
    const allocation=await durationAllocation(project,member);
    if(allocation && allocation.occupied>=allocation.share)continue;
    assigned++;
-   await run('INSERT INTO tasks(campaign,member,title,portal,due,urgent_deadline,expires_at,assigned_on) VALUES(?,?,?,?,?,?,?,?)',project,member,title,portal,deadline.slice(0,10),deadline,window?.expires_at??null,indiaDay());
+   const inserted=await get('INSERT INTO tasks(campaign,member,title,portal,due,urgent_deadline,expires_at,assigned_on) VALUES(?,?,?,?,?,?,?,?) RETURNING id',project,member,title,portal,deadline.slice(0,10),deadline,window?.expires_at??null,indiaDay());
+   await notices.taskEvent('link',inserted.id,'assigned','New urgent task assigned');
   }
   if(!assigned)fail('Every project member has already submitted their allocation.',409);
  },
@@ -888,7 +905,8 @@ const mutations = {
     if(value==='')await run('DELETE FROM portal_limits WHERE campaign=? AND portal=?',Number(data.campaign),portal);
     else await run('INSERT INTO portal_limits(campaign,portal,daily_limit) VALUES(?,?,?) ON CONFLICT(campaign,portal) DO UPDATE SET daily_limit=excluded.daily_limit',Number(data.campaign),portal,dailyLimit(value));
    }
-   await run('INSERT INTO tasks(campaign,member,title,portal,due,assigned_on) VALUES(?,?,?,?,?,?)',Number(data.campaign),member.id,title,portal,data.due,indiaDay());
+   const inserted=await get('INSERT INTO tasks(campaign,member,title,portal,due,assigned_on) VALUES(?,?,?,?,?,?) RETURNING id',Number(data.campaign),member.id,title,portal,data.due,indiaDay());
+   await notices.taskEvent('link',inserted.id,'assigned','New task assigned');
   }
  },
  async submit(data,user) {
@@ -984,6 +1002,7 @@ const mutations = {
   await reviseApproval(submission.member,submission.status,data.status,submission.approved_month);
   await run('UPDATE submissions SET status=?,feedback=?,approved_month=? WHERE id=?',data.status,feedback,data.status==='Approved'?(submission.approved_month||indiaDay().slice(0,7)):null,submission.id);
   await run('UPDATE tasks SET status=? WHERE id=?',data.status,submission.task);
+  await notices.taskEvent('link',submission.task,'review','Submission '+data.status.toLowerCase());
   return {ok:true,review:{id:submission.id,task:submission.task,status:data.status,feedback,taskStatus:data.status}};
  },
 };
@@ -1064,6 +1083,34 @@ const handleRequest = (async (req,res) => {
    return res.end(Buffer.from(match[2],'base64'));
   }
   const admin = user.role === 'admin';
+  if(path==='/api/notifications'){
+   if(req.method==='GET'){
+    if(admin)return json(res,200,await notices.adminStatus(routeURL.searchParams.get('type'),Number(routeURL.searchParams.get('task'))));
+    return json(res,200,await notices.inbox(user));
+   }
+   if(req.method==='POST'){
+    const data=await body(req);
+    const result=await db.transaction(async()=>{
+     const current=await findSessionUser();
+     if(!current)fail('Your session ended. Sign in again.',401);
+     if(admin){
+      if(data.action==='general')await notices.general(data);
+      else if(data.action==='remind')await notices.remindUnopened(data);
+      else fail('Invalid notification action.',403);
+      await run('UPDATE workspace_revision SET version=version+1 WHERE slot=1');
+     }else if(['general','remind'].includes(data.action))fail('Admin access required.',403);
+     else if(data.action==='register')await notices.register(current,data);
+     else if(data.action==='read')return {...await notices.markRead(current,data.id),unread:await notices.unread(current.id)};
+     else if(data.action==='open'){
+      await notices.opened(current,data.type,Number(data.task));
+      return {ok:true,unread:await notices.unread(current.id)};
+     }else fail('Invalid notification action.');
+     return {ok:true};
+    });
+    void notices.drain();
+    return json(res,200,result);
+   }
+  }
   if(req.method==='GET'&&path==='/api/finance'){
    if(!admin)fail('Admin access required.',403);
    const campaign=routeURL.searchParams.get('project');
@@ -1167,6 +1214,7 @@ const handleRequest = (async (req,res) => {
    }
    return json(res,200,{
     version:(await get('SELECT version FROM workspace_revision WHERE slot=1')).version,user, portals:selectablePortals,
+    notificationUnread:admin?undefined:await notices.unread(user.id),
     claims:await listClaims(admin?null:user.id),salaryBanks:admin?undefined:salaryBanks,
     salary:admin?undefined:(await all('SELECT month,approved,paise FROM salary_months WHERE member=? ORDER BY month DESC',user.id)).map(row=>monthlySalary(row.month,row.approved,row.paise)),
     personalApproved:admin?undefined:Number((await get("SELECT COUNT(*) AS count FROM submissions s JOIN tasks t ON t.id=s.task WHERE t.member=? AND s.status='Approved' AND s.created>=? AND s.created<?",user.id,sqlTime(Date.parse(month+'-01T00:00:00Z')-indiaOffset),sqlTime(Date.UTC(Number(month.slice(0,4)),Number(month.slice(5)),1)-indiaOffset))).count),
@@ -1215,7 +1263,11 @@ const handleRequest = (async (req,res) => {
    });
   }
   if (req.method === 'POST' && path === '/api/logout') {
-   await run('DELETE FROM oauth_sessions WHERE token=?',sessionHash(token));
+   const data=await body(req);
+   await db.transaction(async()=>{
+    if(!admin)await notices.logout(user,data.device);
+    await run('DELETE FROM oauth_sessions WHERE token=?',sessionHash(token));
+   });
    res.setHeader('Set-Cookie',cookieName+'='+cookieFlags+'; Max-Age=0');
    return json(res,200,{ok:true});
   }
@@ -1245,7 +1297,7 @@ const handleRequest = (async (req,res) => {
   }catch(error){
    for(const id of data.createdAssets)await db.transaction(()=>enqueueCleanup(id));
    throw error;
-  }finally{void cleanProofs();}
+  }finally{void cleanProofs();void notices.drain();}
   return json(res,200,result ?? {ok:true});
  } catch (error) {
   if (!error.status) console.error(error);
@@ -1297,3 +1349,10 @@ await get('SELECT users.firebase_uid,oauth_sessions.absolute_expiry,campaigns.ti
 ready=true;
 startup('Database ready');
 console.log('PR API listening on '+port);
+if(notices){
+ const sendPending=()=>notices.drain();
+ const checkDeadlines=()=>db.transaction(()=>notices.reminders()).then(sendPending).catch(()=>console.warn('Notification reminders pending.'));
+ void checkDeadlines();
+ setInterval(sendPending,10000).unref();
+ setInterval(checkDeadlines,60000).unref();
+}
