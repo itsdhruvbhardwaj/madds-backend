@@ -101,3 +101,41 @@ test('Instagram sync, date selection, page isolation, XLSX and revocation',async
  await admin({handle:"page",email,action:'revoke'});
  await assert.rejects(report(email,{}),{status:403});
 });
+
+test('reel sync paginates, deduplicates and preserves honest totals for export',async t=>{
+ const db=new DatabaseSync(':memory:');
+ t.after(()=>db.close());
+ const adapter={exec:s=>db.exec(s)};
+ for(const method of ['get','run','all'])adapter[method]=(s,...args)=>db.prepare(s)[method](...args);
+ const item=id=>({id,media_product_type:'REELS',permalink:'https://www.instagram.com/reel/'+id+'/',timestamp:new Date().toISOString(),like_count:2,comments_count:1});
+ let pageRequests=0,failed=false;
+ const mock=async url=>{
+  const {pathname,searchParams}=new URL(url);
+  if(pathname.endsWith('/me'))return Response.json({id:'123',username:'page',followers_count:10});
+  if(pathname.endsWith('/media')){
+   pageRequests++;
+   return Response.json(searchParams.get('after')==='cursor'?{data:[item('9'),item('10'),item('11')]}:{data:[item('9')],paging:{next:'https://graph.instagram.com/next',cursors:{after:'cursor'}}});
+  }
+  if(pathname.endsWith('/123/insights'))return Response.json({data:['views','likes','comments'].map(name=>({name,total_value:{value:10000}}))});
+  if(pathname.endsWith('/11/insights')||failed&&pathname.endsWith('/9/insights'))return Response.json({error:{code:100}},{status:400});
+  return Response.json({data:[{name:'views',values:[{value:pathname.endsWith('/9/insights')?1172:328}]}]});
+ };
+ const {admin,report,refresh}=await clientReports(adapter,[{token:'mock',handle:'page'}],mock);
+ await admin({handle:'page',email:'test@example.com',action:'grant'});
+ await refresh();
+ failed=true;
+ await refresh();
+ assert.equal(pageRequests,4);
+ const data=await report('test@example.com',{});
+ assert.equal(data.reels.length,3);
+ assert.equal(data.reels.reduce((n,r)=>n+Number(r.views??0),0),1500);
+ assert.equal(data.reels.find(r=>r.link.endsWith('/11/')).views,null);
+ assert.ok(data.sync[0].status.includes('Reel metrics incomplete'));
+ assert.equal((await admin({action:'list'})).reels.length,3);
+ const book=new ExcelJS.Workbook();
+ await book.xlsx.load(await workbook(data));
+ const totals=book.getWorksheet('Reel totals');
+ assert.equal(totals.getRow(3).getCell(3).value,1500);
+ assert.equal(totals.getRow(3).getCell(6).value,1);
+ assert.equal(book.getWorksheet('Account Insights').getRow(2).getCell(4).value,10000);
+});

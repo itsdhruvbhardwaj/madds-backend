@@ -161,16 +161,39 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
    for(const name of names)if(metrics[name]==null)issues.add(name+' unavailable');
    if(Object.values(metrics).some(valid))await save(handle,day,metrics,'Instagram');
   }
-  const {data}=await graph(me.id+'/media',{fields:'id,media_product_type,permalink,timestamp,like_count,comments_count',limit:25});
-  for(const item of data){
-   if(item.media_product_type!=='REELS'||!/^https:\/\/www\.instagram\.com\//.test(item.permalink))continue;
-   const day=new Date(Date.parse(item.timestamp)+19800000).toISOString().slice(0,10);
-
-   const insights=await graph(item.id+'/insights',{metric:'views'});
-   await run(`INSERT INTO page_media VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(handle,media) DO UPDATE SET
-    handle=excluded.handle,views=excluded.views,likes=excluded.likes,comments=excluded.comments,updated=excluded.updated`,
-    handle,item.id,day,item.permalink,count(insights.data[0].values[0].value),count(item.like_count),count(item.comments_count),new Date().toISOString());
-  }
+  // Fetch every available page of reels. Reconstruct requests using only the
+  // cursor so tokens and credentials stay on the configured Graph host.
+  const cursors=new Set(),seen=new Set();
+  let after;
+  do{
+   let page;
+   try{page=await graph(me.id+'/media',{fields:'id,media_product_type,permalink,timestamp,like_count,comments_count',limit:25,...(after?{after}:{})})}
+   catch{issues.add('Reel listing incomplete');break}
+   if(!Array.isArray(page.data)){issues.add('Reel listing incomplete');break}
+   for(const item of page.data){
+    if(item.media_product_type!=='REELS'||!/^https:\/\/www\.instagram\.com\//.test(item.permalink)||seen.has(item.id))continue;
+    if(!item.id||!Number.isFinite(Date.parse(item.timestamp))){issues.add('Reel listing incomplete');continue}
+    seen.add(item.id);
+    const day=new Date(Date.parse(item.timestamp)+19800000).toISOString().slice(0,10);
+    let views=null;
+    try{
+     const insights=await graph(item.id+'/insights',{metric:'views'});
+     const metric=insights.data?.find(row=>row.name==='views')??(insights.data?.length===1&&!insights.data[0]?.name?insights.data[0]:null);
+     const value=metric?.total_value?.value??metric?.values?.[0]?.value;
+     if(valid(value))views=value;
+    }catch{}
+    const likes=valid(item.like_count)?item.like_count:null,comments=valid(item.comments_count)?item.comments_count:null;
+    if([views,likes,comments].some(value=>value==null))issues.add('Reel metrics incomplete');
+    await run(`INSERT INTO page_media VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(handle,media) DO UPDATE SET
+     day=excluded.day,link=excluded.link,views=excluded.views,likes=excluded.likes,comments=excluded.comments,updated=excluded.updated
+     WHERE excluded.views IS NOT NULL AND excluded.likes IS NOT NULL AND excluded.comments IS NOT NULL`,
+     handle,item.id,day,item.permalink,views,likes,comments,new Date().toISOString());
+   }
+   if(!page.paging?.next)break;
+   after=page.paging.cursors?.after;
+   if(typeof after!=='string'||!after||cursors.has(after)){issues.add('Reel listing incomplete');break}
+   cursors.add(after);
+  }while(true);
   return issues.size?'Partial - '+[...issues].join(', '):'Synced';
  }
  const jobs=new Map();
@@ -241,7 +264,8 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
    return {...p,viewers,previous:previous.filter(a=>a.handle===p.handle&&!viewers.includes(a.email)).map(a=>a.email),syncing:jobs.has(p.handle)};
   });
   return {instagramReady:ig.ready,links,today:dayAt(),
-   rows:await all('SELECT d.* FROM page_daily d JOIN ig_library USING(handle) ORDER BY day DESC,handle')};
+   rows:await all('SELECT d.* FROM page_daily d JOIN ig_library USING(handle) ORDER BY day DESC,handle'),
+   reels:await all('SELECT m.day,m.handle,m.link,m.views,m.likes,m.comments,m.updated FROM page_media m JOIN ig_library USING(handle) ORDER BY day DESC,handle,m.media')};
  }
  async function report(email,{handle='',overall=false,from=dayAt(-6),to=dayAt()}){
   const available=(await all('SELECT handle FROM page_access WHERE email=? ORDER BY handle',email)).map(p=>p.handle);
@@ -259,7 +283,8 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
   if(!validDay(from)||!validDay(to)||from>to||to>dayAt()||(overall!==true&&Date.parse(to)-Date.parse(from)>365*dayMs))reject('Choose up to 366 days ending today or earlier.');
   const read=async(table,fields)=>all('SELECT '+fields+' FROM '+table+scope+' AND day BETWEEN ? AND ? ORDER BY day DESC,handle',...args,from,to);
   const photos=Object.fromEntries((await all('SELECT handle,photo FROM page_photos'+scope,...args)).map(r=>[r.handle,r.photo]));
-  return {photos,available,handle,from,to,pages:handle?[handle]:available,today:dayAt(),daily:await read('page_daily','day,handle,followers,views,likes,comments,source,updated'),
+  const sync=await all('SELECT handle,status,checked FROM page_sync'+scope,...args);
+  return {photos,sync,available,handle,from,to,overall:overall===true,pages:handle?[handle]:available,today:dayAt(),daily:await read('page_daily','day,handle,followers,views,likes,comments,source,updated'),
    reels:await read('page_media','day,handle,link,views,likes,comments,updated')};
  }
  return {admin,report,refresh,instagramAction};
@@ -268,7 +293,7 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
 export async function workbook(report){
  const book=new ExcelJS.Workbook();
  for(const [name,rows,keys] of [
-  ['Daily metrics',report.daily,['day','handle','followers','views','likes','comments','source','updated']],
+  ['Account Insights',report.daily,['day','handle','followers','views','likes','comments','source','updated']],
   ['Reels - lifetime',report.reels,['day','handle','link','views','likes','comments','updated']]
  ]){
   const sheet=book.addWorksheet(name);
@@ -276,5 +301,23 @@ export async function workbook(report){
   sheet.getRow(1).font={bold:true};
   for(const row of rows)sheet.addRow(Object.fromEntries(Object.entries(row).map(([k,v])=>[k,v!=null&&['views','likes','comments','followers'].includes(k)?Number(v):v])));
  }
+ const summary=book.addWorksheet('Reel totals');
+ summary.columns=['handle','reels','views','likes','comments','incomplete reels'].map(key=>({key,header:key,width:25}));
+ summary.getRow(1).font={bold:true};
+ const grouped=new Map((report.pages||[]).map(handle=>[handle,[]]));
+ for(const reel of report.reels){
+  if(!grouped.has(reel.handle))grouped.set(reel.handle,[]);
+  grouped.get(reel.handle).push(reel);
+ }
+ const total=(handle,rows)=>({
+  handle,reels:rows.length,
+  ...Object.fromEntries(['views','likes','comments'].map(key=>[key,rows.some(row=>row[key]!=null)?rows.reduce((sum,row)=>sum+Number(row[key]??0),0):null])),
+  'incomplete reels':rows.filter(row=>['views','likes','comments'].some(key=>row[key]==null)).length
+ });
+ for(const [handle,rows] of grouped)summary.addRow(total(handle,rows));
+ const grand=summary.addRow(total('Total',report.reels));
+ grand.font={bold:true};
+ summary.addRow(['Lifetime metrics for reels published within the report period.']);
+ summary.addRow(['Missing metrics are blank and excluded from totals. Account Insights uses a separate metric scope.']);
  return book.xlsx.writeBuffer();
 }
