@@ -31,8 +31,8 @@ if(hosted && (!configured || !db.postgres))throw Error('Client hosting requires 
 const temporaryPreview=false;
 import {clientReports,workbook} from './client.mjs';
 startup('Initializing client reports');
-const loadReports=()=>clientReports(db,JSON.parse(process.env.IG_ACCOUNTS||'[]'),fetch,process.env,migrate);
-const reports=migrate?await db.transaction(loadReports):await loadReports();
+const loadReports=()=>clientReports(db,JSON.parse(process.env.IG_ACCOUNTS||'[]'),fetch,process.env,migrate,!readOnly);
+const reports=readOnly?await loadReports():await db.transaction(loadReports);
 if(!readOnly && process.env.RUN_INSTAGRAM_SYNC==='true' && (process.env.IG_ACCOUNTS||process.env.IG_TOKEN_KEY)){
  const sync=()=>reports.refresh().catch(()=>console.warn('Instagram sync unavailable'));
  void sync();

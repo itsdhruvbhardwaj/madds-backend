@@ -1,5 +1,6 @@
 import {instagram} from './instagram.mjs';
 import ExcelJS from 'exceljs';
+import {reelGains} from './reel-gains.mjs';
 
 const dayMs=86400000;
 export const dayAt=(offset=0)=>new Date(Date.now()+19800000+offset*dayMs).toISOString().slice(0,10);
@@ -12,7 +13,7 @@ function validDay(day){
  return /^\d{4}-\d\d-\d\d$/.test(day)&&Number.isFinite(Date.parse(day))&&new Date(day).toISOString().startsWith(day);
 }
 
-export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env,migrate=true){
+export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env,migrate=true,initializeReporting=true){
  const {exec,run,all,get}=db;
  // One-time copy. Reporting rows must survive deletion of the original Socials campaign.
  const exists=async name=>!!await get(db.postgres?
@@ -87,6 +88,29 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
  }
  await exec('CREATE TABLE IF NOT EXISTS page_photos(handle TEXT PRIMARY KEY REFERENCES ig_library(handle) ON DELETE CASCADE,photo TEXT NOT NULL)');
  for(const account of accounts)await run('INSERT INTO ig_library(handle) VALUES(?) ON CONFLICT DO NOTHING',account.handle);
+ }
+ // Additive feature tables only. Existing PR and reporting schemas stay intact.
+ if(initializeReporting){
+  const seed=!await exists('reel_readings');
+  await exec(`CREATE TABLE IF NOT EXISTS reel_readings(
+   handle TEXT NOT NULL,media TEXT NOT NULL,recorded_at TEXT NOT NULL,views BIGINT,likes BIGINT,comments BIGINT,
+   PRIMARY KEY(handle,media,recorded_at));
+   CREATE INDEX IF NOT EXISTS reel_readings_period ON reel_readings(handle,recorded_at);
+   CREATE TABLE IF NOT EXISTS client_directory(email TEXT PRIMARY KEY,name TEXT NOT NULL);`);
+  if(seed)for(const row of await all('SELECT * FROM page_media')){
+   if(Number.isFinite(Date.parse(row.updated)))await run('INSERT INTO reel_readings VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING',
+    row.handle,row.media,new Date(row.updated).toISOString(),row.views,row.likes,row.comments);
+  }
+  await exec('INSERT INTO client_directory(email,name) SELECT DISTINCT email,email FROM page_access WHERE 1=1 ON CONFLICT(email) DO NOTHING');
+ }
+ async function gains(handles,from,to){
+  if(!handles.length)return {reels:[],gainDays:[]};
+  const scope='handle IN ('+handles.map(()=>'?').join(',')+')';
+  const start=new Date(Date.parse(from+'T00:00:00+05:30')).toISOString();
+  const end=new Date(Date.parse(to+'T00:00:00+05:30')+dayMs).toISOString();
+  const media=await all('SELECT handle,media,day,link FROM page_media WHERE '+scope+' AND day<=? ORDER BY day DESC,handle,media',...handles,to);
+  const snapshots=await all('SELECT * FROM reel_readings WHERE '+scope+' AND recorded_at>=? AND recorded_at<? ORDER BY recorded_at',...handles,start,end);
+  return reelGains(media,snapshots,from,to);
  }
  async function pages(){
   const rows=await all('SELECT handle,account_id,status,checked,photo FROM ig_library LEFT JOIN page_sync USING(handle) LEFT JOIN page_photos USING(handle) ORDER BY handle');
@@ -184,10 +208,12 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
     }catch{}
     const likes=valid(item.like_count)?item.like_count:null,comments=valid(item.comments_count)?item.comments_count:null;
     if([views,likes,comments].some(value=>value==null))issues.add('Reel metrics incomplete');
+    const recordedAt=new Date().toISOString();
     await run(`INSERT INTO page_media VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(handle,media) DO UPDATE SET
      day=excluded.day,link=excluded.link,views=excluded.views,likes=excluded.likes,comments=excluded.comments,updated=excluded.updated
      WHERE excluded.views IS NOT NULL AND excluded.likes IS NOT NULL AND excluded.comments IS NOT NULL`,
-     handle,item.id,day,item.permalink,views,likes,comments,new Date().toISOString());
+     handle,item.id,day,item.permalink,views,likes,comments,recordedAt);
+    if([views,likes,comments].some(value=>value!=null))await run('INSERT INTO reel_readings VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING',handle,item.id,recordedAt,views,likes,comments);
    }
    if(!page.paging?.next)break;
    after=page.paging.cursors?.after;
@@ -227,7 +253,25 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
   return result;
  }
  async function admin({action,email,handle,day,...metrics}){
-  if(action!=='list'){
+  if(action==='clientSave'||action==='clientRemove'){
+   email=String(email||'').trim().toLowerCase();
+   if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)||email.length>254)reject('Enter a valid Google email.');
+   if(action==='clientRemove'){
+    await run('DELETE FROM page_access WHERE email=?',email);
+    await run('DELETE FROM client_directory WHERE email=?',email);
+   }else{
+    const name=String(metrics.name||'').trim();
+    if(!name||name.length>160)reject('Enter a client name.');
+    if(!Array.isArray(metrics.handles)||metrics.handles.some(h=>typeof h!=='string'))reject('Select valid fanpages.');
+    const allowed=new Set((await pages()).map(p=>p.handle));
+    const selected=[...new Set(metrics.handles)];
+    if(selected.some(h=>!allowed.has(h)))reject('Unknown fanpage.');
+    if(metrics.create==='1'&&await get('SELECT 1 FROM client_directory WHERE email=?',email))reject('This client already exists. Open their entry to edit access.');
+    await run('INSERT INTO client_directory(email,name) VALUES(?,?) ON CONFLICT(email) DO UPDATE SET name=excluded.name',email,name);
+    await run('DELETE FROM page_access WHERE email=?',email);
+    for(const page of selected)await run('INSERT INTO page_access VALUES(?,?) ON CONFLICT DO NOTHING',page,email);
+   }
+  }else if(action!=='list'){
    handle=String(handle??'').trim().replace(/^@/,'').toLowerCase();
    if(!/^[a-z0-9._]{1,30}$/.test(handle))reject('Enter an Instagram username.');
    const page=(await pages()).find(p=>p.handle===handle);
@@ -239,6 +283,7 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
     email=String(email||'').trim().toLowerCase();
     if(!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)||email.length>254)reject('Enter a valid Google email.');
     await run(action==='grant'?'INSERT INTO page_access VALUES(?,?) ON CONFLICT DO NOTHING':'DELETE FROM page_access WHERE handle=? AND email=?',handle,email);
+    if(action==='grant')await run('INSERT INTO client_directory(email,name) VALUES(?,?) ON CONFLICT DO NOTHING',email,email);
    }else if(action==='save'){
     if(!validDay(day))reject('Select a valid date.');
     if(!page.manual)reject('This page syncs automatically.');
@@ -263,9 +308,18 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
    const viewers=access.filter(a=>a.handle===p.handle).map(a=>a.email);
    return {...p,viewers,previous:previous.filter(a=>a.handle===p.handle&&!viewers.includes(a.email)).map(a=>a.email),syncing:jobs.has(p.handle)};
   });
+  const clients=(await all('SELECT email,name FROM client_directory ORDER BY name,email')).map(client=>({...client,handles:access.filter(row=>row.email===client.email).map(row=>row.handle)}));
+  let from=metrics.from||dayAt(-6),to=metrics.to||dayAt();
+  if(metrics.overall===true){
+   const first=await get('SELECT MIN(day) AS first_day FROM (SELECT MIN(day) AS day FROM page_media JOIN ig_library USING(handle) UNION ALL SELECT MIN(day) AS day FROM page_daily JOIN ig_library USING(handle)) AS history');
+   from=first?.first_day||to;
+  }
+  if(!validDay(from)||!validDay(to)||from>to||to>dayAt())reject('Choose a valid date range ending today or earlier.');
+  const activity=await gains(links.map(page=>page.handle),from,to);
   return {instagramReady:ig.ready,links,today:dayAt(),
+   clients,from,to,...activity,
    rows:await all('SELECT d.* FROM page_daily d JOIN ig_library USING(handle) ORDER BY day DESC,handle'),
-   reels:await all('SELECT m.day,m.handle,m.link,m.views,m.likes,m.comments,m.updated FROM page_media m JOIN ig_library USING(handle) ORDER BY day DESC,handle,m.media')};
+  };
  }
  async function report(email,{handle='',overall=false,from=dayAt(-6),to=dayAt()}){
   const available=(await all('SELECT handle FROM page_access WHERE email=? ORDER BY handle',email)).map(p=>p.handle);
@@ -284,8 +338,9 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
   const read=async(table,fields)=>all('SELECT '+fields+' FROM '+table+scope+' AND day BETWEEN ? AND ? ORDER BY day DESC,handle',...args,from,to);
   const photos=Object.fromEntries((await all('SELECT handle,photo FROM page_photos'+scope,...args)).map(r=>[r.handle,r.photo]));
   const sync=await all('SELECT handle,status,checked FROM page_sync'+scope,...args);
-  return {photos,sync,available,handle,from,to,overall:overall===true,pages:handle?[handle]:available,today:dayAt(),daily:await read('page_daily','day,handle,followers,views,likes,comments,source,updated'),
-   reels:await read('page_media','day,handle,link,views,likes,comments,updated')};
+  const scopedPages=handle?[handle]:available;
+  const activity=await gains(scopedPages,from,to);
+  return {photos,sync,available,handle,from,to,overall:overall===true,pages:scopedPages,today:dayAt(),daily:await read('page_daily','day,handle,followers,views,likes,comments,source,updated'),...activity};
  }
  return {admin,report,refresh,instagramAction};
 }
@@ -294,7 +349,7 @@ export async function workbook(report){
  const book=new ExcelJS.Workbook();
  for(const [name,rows,keys] of [
   ['Account Insights',report.daily,['day','handle','followers','views','likes','comments','source','updated']],
-  ['Reels - lifetime',report.reels,['day','handle','link','views','likes','comments','updated']]
+  ['Reel gains',report.reels,['day','handle','link','views','likes','comments','baseline','updated','coverage']]
  ]){
   const sheet=book.addWorksheet(name);
   sheet.columns=keys.map(key=>({key,header:key,width:key==='link'?55:24}));
@@ -317,7 +372,7 @@ export async function workbook(report){
  for(const [handle,rows] of grouped)summary.addRow(total(handle,rows));
  const grand=summary.addRow(total('Total',report.reels));
  grand.font={bold:true};
- summary.addRow(['Lifetime metrics for reels published within the report period.']);
- summary.addRow(['Missing metrics are blank and excluded from totals. Account Insights uses a separate metric scope.']);
+ summary.addRow(['Net gains observed between readings inside the selected period. Older reels need two valid readings.']);
+ summary.addRow(['Missing metrics are blank and excluded. Account Insights uses a separate metric scope.']);
  return book.xlsx.writeBuffer();
 }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {studio} from '../test-support/studio.mjs';
 import {clientReports,workbook,dayAt} from '../src/client/client.mjs';
+import {reelGains} from '../src/client/reel-gains.mjs';
 import ExcelJS from 'exceljs';
 
 test('verified client admin manages reports without membership in the Socials admin list',async t=>{
@@ -26,6 +27,14 @@ test('verified client admin manages reports without membership in the Socials ad
  const viewer={email:'client@example.com',handle:'example'};
  assert.equal((await request('manager','save',{...save,handle:'second',views:888})).status,200);
  assert.equal((await request('manager','grant',viewer)).status,200);
+ const directory=await (await request('manager','list')).json();
+ assert.deepEqual(directory.clients,[{email:viewer.email,name:viewer.email,handles:['example']}]);
+ assert.equal((await request('client','clientSave',{email:viewer.email,name:'Client',handles:['second']})).status,403);
+ assert.equal((await request('manager','clientSave',{email:viewer.email,name:'Client',handles:['example','second']})).status,200);
+ assert.equal((await request('manager','clientSave',{email:viewer.email,name:'Duplicate',handles:[],create:'1'})).status,400);
+ assert.equal((await request('manager','clientSave',{email:viewer.email,name:'Client',handles:['unknown']})).status,400);
+ assert.deepEqual((await (await request('client','list',{},'client-report')).json()).pages,['example','second']);
+ assert.equal((await request('manager','clientSave',{email:viewer.email,name:'Client',handles:['example']})).status,200);
  assert.equal((await request('client','grant',{...viewer,handle:'second'})).status,403);
  const report=await (await request('client','list',{},'client-report')).json();
  assert.deepEqual(report.pages,['example']);
@@ -37,6 +46,22 @@ test('verified client admin manages reports without membership in the Socials ad
  assert.deepEqual((await (await request('client','list',{},'client-report')).json()).pages,['second']);
  assert.equal((await request('manager','removeGlobal',{handle:'second'})).status,200);
  assert.equal((await request('client','list',{},'client-report')).status,403);
+});
+
+test('period gains count older reels only between readings inside the IST date range',()=>{
+ const media=['old','new','unmeasured'].map(media=>({handle:'fan',media,day:media==='new'?'2026-12-19':'2026-12-18'}));
+ const reading=(media,recorded_at,views)=>({handle:'fan',media,recorded_at,views,likes:0,comments:0});
+ const samples=[
+  reading('old','2026-12-18T18:29:00Z',900),
+  reading('old','2026-12-19T00:00:00Z',1000),
+  reading('old','2026-12-19T12:00:00Z',1300),
+  reading('old','2026-12-19T18:30:00Z',2000),
+  reading('new','2026-12-19T03:00:00Z',100),
+  reading('unmeasured','2026-12-19T03:00:00Z',700)
+ ];
+ const result=reelGains(media,samples,'2026-12-19','2026-12-19');
+ assert.deepEqual(result.reels.map(r=>r.views),[300,100,null]);
+ assert.deepEqual(result.gainDays,[{day:'2026-12-19',views:400,likes:0,comments:0}]);
 });
 
 test('existing reports migrate once and survive Socials deletion',async t=>{
