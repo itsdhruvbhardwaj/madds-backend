@@ -9,12 +9,13 @@ test('Instagram OAuth binds admin and username, renews encrypted tokens and disc
  t.after(()=>db.close());
  const adapter={exec:s=>db.exec(s),transaction:fn=>fn()};
  for(const method of ['get','run','all'])adapter[method]=(s,...args)=>db.prepare(s)[method](...args);
- const env={IG_APP_ID:'123',IG_APP_SECRET:'test-secret',IG_REDIRECT_URI:'https://client.example/admin',IG_TOKEN_KEY:randomBytes(32).toString('base64')};
- let renewed=false;
+ const env={IG_APP_ID:'123',IG_APP_SECRET:'test-secret',IG_REDIRECT_URI:'https://client.example/admin',IG_REDIRECT_URIS:'https://client.maddsofficial.com/admin',IG_TOKEN_KEY:randomBytes(32).toString('base64')};
+ let renewed=false,exchangedRedirect;
  const mock=async(url,opts)=>{
   const {pathname}=new URL(url);
   if(pathname==='/oauth/access_token'){
    assert.equal(opts.body.get('code'),'valid');
+   exchangedRedirect=opts.body.get('redirect_uri');
    return Response.json({access_token:'short'});
   }
   if(pathname==='/access_token')return Response.json({access_token:'secret-value',expires_in:7*86400});
@@ -40,7 +41,13 @@ test('Instagram OAuth binds admin and username, renews encrypted tokens and disc
  assert.ok(!url.includes(env.IG_APP_SECRET));
  await assert.rejects(finish(state,'other@example.com'),/expired/);
  await finish(state);
+ assert.equal(exchangedRedirect,env.IG_REDIRECT_URI);
  await assert.rejects(finish(state),/already used/);
+ await assert.rejects(instagramAction(email,{action:'instagramStart',handle:'fanpage',redirectUri:'https://unrelated.example/admin'}),/not configured/);
+ const custom=await instagramAction(email,{action:'instagramStart',handle:'fanpage',redirectUri:env.IG_REDIRECT_URIS});
+ assert.equal(new URL(custom.url).searchParams.get('redirect_uri'),env.IG_REDIRECT_URIS);
+ await finish(custom.state);
+ assert.equal(exchangedRedirect,env.IG_REDIRECT_URIS);
  await refresh();
  assert.ok(renewed);
  const result=await admin({action:'list'});

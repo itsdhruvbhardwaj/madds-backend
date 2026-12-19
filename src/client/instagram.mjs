@@ -1,15 +1,23 @@
-import {createCipheriv,createDecipheriv,randomBytes} from 'node:crypto';
+import {createCipheriv,createDecipheriv,createHash,randomBytes} from 'node:crypto';
 
 const day=86400000;
 function fail(message,status=400){throw Object.assign(Error(message),{status})}
 
 export async function instagram(db,fetcher=fetch,env=process.env,migrate=true){
  const {get,run,exec,transaction}=db;
- const {IG_APP_ID:client_id,IG_APP_SECRET:client_secret,IG_REDIRECT_URI:redirect_uri}=env;
+ const {IG_APP_ID:client_id,IG_APP_SECRET:client_secret,IG_REDIRECT_URI:defaultRedirect}=env;
+ const validRedirect=value=>{
+  try{
+   const url=new URL(value);
+   return url.protocol==='https:'&&!url.username&&!url.password&&!url.search&&!url.hash&&url.pathname==='/admin'&&value===url.href;
+  }catch{return false}
+ };
+ const redirects=[...new Set([defaultRedirect,...(env.IG_REDIRECT_URIS||'').split(',').map(value=>value.trim())].filter(validRedirect))];
+ const fingerprint=uri=>createHash('sha256').update(uri).digest('hex');
  const key=Buffer.from(env.IG_TOKEN_KEY||'','base64');
  const config=env.IG_CONFIG_ID;
  const graph='https://graph.facebook.com/'+(env.IG_VERSION||'v24.0');
- const ready=(!config||/^\d+$/.test(config))&&!!(client_id&&client_secret&&key.length===32&&/^https:\/\/[^/?#]+\/admin$/.test(redirect_uri));
+ const ready=(!config||/^\d+$/.test(config))&&!!(client_id&&client_secret&&key.length===32&&redirects.includes(defaultRedirect));
  if(migrate){
  await exec(`
  CREATE TABLE IF NOT EXISTS ig_pending(
@@ -60,12 +68,15 @@ export async function instagram(db,fetcher=fetch,env=process.env,migrate=true){
   if(!response.access_token||!(response.expires_in>0))fail('Instagram did not return a renewable token.',502);
   return Date.now()+Number(response.expires_in)*1000;
  }
- async function authorize(email,{action,handle,state,code}){
+ async function authorize(email,{action,handle,state,code,redirectUri}){
   if(!ready)fail('Instagram setup is incomplete. Configure the Instagram app credentials, redirect URI and token key on the backend.',503);
   if(action==='instagramStart'){
    handle=String(handle||'').trim().replace(/^@/,'').toLowerCase();
    if(!/^[a-z0-9._]{1,30}$/.test(handle))fail('Enter the Instagram username to connect.');
-   state=randomBytes(32).toString('hex');
+   const redirect_uri=redirectUri??defaultRedirect;
+   if(!redirects.includes(redirect_uri))fail('Instagram is not configured for this Client hostname.');
+   // Bind the chosen callback to the random, single-use state stored in the database.
+   state=randomBytes(32).toString('hex')+'.'+fingerprint(redirect_uri);
    await transaction(async()=>{
     await run('DELETE FROM ig_pending WHERE expires<=? OR (campaign IS NULL AND handle=?)',Date.now(),handle);
     await run('INSERT INTO ig_pending VALUES(?,?,?,?,?)',state,null,email,handle,Date.now()+600000);
@@ -79,6 +90,11 @@ export async function instagram(db,fetcher=fetch,env=process.env,migrate=true){
    return {url:'https://www.instagram.com/oauth/authorize?'+params,state};
   }
   if(action!=='instagramFinish'||typeof code!=='string'||!code||code.length>5000||typeof state!=='string')fail('Invalid Instagram callback.');
+  // The original state format remains valid for authorizations already in flight.
+  const [nonce,digest]=state.split('.');
+  if(!/^[a-f0-9]{64}$/.test(nonce)||state.split('.').length>2)fail('Invalid Instagram callback.');
+  const redirect_uri=digest?redirects.find(uri=>fingerprint(uri)===digest):state===nonce?defaultRedirect:null;
+  if(!redirect_uri)fail('Instagram authorization callback is invalid. Connect again.');
   const pending=await transaction(()=>get('DELETE FROM ig_pending WHERE state=? AND campaign IS NULL AND email=? AND expires>? RETURNING handle',state,email,Date.now()));
   if(!pending)fail('Instagram authorization expired or already used. Connect again.');
   handle=pending.handle;
