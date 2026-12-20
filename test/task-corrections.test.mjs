@@ -53,14 +53,17 @@ test('only expired, uncorrected requests are rejected and legacy requests receiv
  assert.equal(await expireCorrections(db,notices,now),0);
 });
 
-test('summaries count lifetime tasks once and scope them to the member and project',async t=>{
+test('summaries count required submissions and individual review outcomes across projects',async t=>{
  const db=database();t.after(()=>db.sqlite.close());
  db.sqlite.exec(`
   INSERT INTO tasks VALUES(1,10,2,'Approved','2020-01-01',NULL,NULL),(2,20,3,'Rejected','2020-01-01',NULL,NULL);
-  INSERT INTO engagement_tasks VALUES(1,10,2,'Approved','2020-01-01','2020-01-01',NULL,0,2);
-  INSERT INTO engagement_submissions(id,task,status,correction_until) VALUES(1,1,'Approved',NULL),(2,1,'Approved',NULL),(3,1,'Rejected',NULL);
+  INSERT INTO engagement_tasks VALUES(1,10,2,'Approved','2020-01-01','2020-01-01',NULL,0,2),
+    (2,10,2,'Changes requested','2020-01-01','2020-01-01',NULL,0,2);
+  INSERT INTO engagement_submissions(id,task,status,correction_until) VALUES
+    (1,1,'Approved',NULL),(2,1,'Submitted',NULL),(3,1,'Rejected',NULL),
+    (4,2,'Approved',NULL),(5,2,'Changes requested',1);
  `);
  const rows=await teamTaskSummaries(db,2);
- assert.deepEqual(rows.get(10),{assigned:2,completed:2,changes:0,rejected:1});
+ assert.deepEqual(rows.get(10),{assigned:5,completed:4,approved:3,changes:1,rejected:1});
  assert.equal(rows.has(20),false);
 });

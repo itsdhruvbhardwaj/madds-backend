@@ -29,7 +29,7 @@ async function setup(t,options){
  return {...server,call};
 }
 
-test('startup clears old removed profiles without deleting active or restorable members',async t=>{
+test('startup archives old removed profiles and retains active and restorable members',async t=>{
  const {db,close,api}=await studio({initialSql:`
   CREATE TABLE users(id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE,role TEXT NOT NULL,password TEXT NOT NULL,
     active INTEGER NOT NULL DEFAULT 1,email TEXT,firebase_uid TEXT);
@@ -42,21 +42,22 @@ test('startup clears old removed profiles without deleting active or restorable 
   INSERT INTO sessions VALUES('removed',41,0),('other',43,0);
  `});
  t.after(close);
- assert.deepEqual(db.prepare('SELECT id FROM users WHERE id>=41 ORDER BY id').all().map(r=>r.id),[42,43,44]);
+ assert.deepEqual(db.prepare('SELECT id FROM users WHERE id>=41 ORDER BY id').all().map(r=>r.id),[41,42,43,44]);
  assert.deepEqual(db.prepare('SELECT token FROM sessions').all().map(r=>r.token),['other']);
  const state=await (await api(1,'state')).json();
- assert.ok(!state.members.some(m=>m.id===41));
+ assert.ok(state.members.some(m=>m.id===41&&m.active===0&&m.archived_at));
  assert.ok(state.members.some(m=>m.id===42&&m.active===0));
  assert.ok(state.members.some(m=>m.id===43&&m.email===null));
  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
 });
 
-test('only an admin can permanently delete a matching revoked account',async t=>{
+test('only an admin can archive a matching account and the old delete action archives safely',async t=>{
  const {call,db}=await setup(t);
  const deletion={member:2,confirmation:'Riya Gupta',email:'riya@example.com'};
  db.prepare("UPDATE users SET firebase_uid='old-google-id' WHERE id=2").run();
  await call(1,'deleteMember',deletion,409);
  await call(1,'deleteMember',{member:1,email:'admin@example.com',confirmation:'Admin'},409);
+ await call(1,'archiveMember',{member:1,email:'admin@example.com',confirmation:'Admin'},409);
  await call(1,'teamGroup',{name:'Group',members:[2,3]});
  await call(1,'engagementTask',timedTask);
  await call(1,'urgentTask',{...timedTask,kind:'link'});
@@ -64,31 +65,40 @@ test('only an admin can permanently delete a matching revoked account',async t=>
  await call(1,'memberAccess',{member:2,active:false});
  await call(2,'state',undefined,401);
  await call(3,'deleteMember',deletion,403);
+ await call(3,'archiveMember',deletion,403);
  await call(1,'deleteMember',{...deletion,email:'old@example.com'},409);
  await call(1,'deleteMember',{...deletion,confirmation:'Dev'},409);
  await call(1,'memberAccess',{member:2,active:true});
  await call(1,'deleteMember',deletion,409);
  await call(1,'memberAccess',{member:2,active:false});
  await call(1,'deleteMember',deletion);
- assert.equal(db.prepare('SELECT id FROM users WHERE id=2').get(),undefined);
+ const archived=db.prepare('SELECT active,archived_at,firebase_uid FROM users WHERE id=2').get();
+ assert.equal(archived.active,0);
+ assert.ok(archived.archived_at);
+ assert.equal(archived.firebase_uid,'old-google-id');
  for(const table of ['tasks','engagement_tasks','project_members','team_group_members','link_drafts']){
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM '+table+' WHERE member=2').get().n,0);
+  assert.ok(db.prepare('SELECT COUNT(*) AS n FROM '+table+' WHERE member=2').get().n>0);
  }
- assert.deepEqual((await call(1,'state')).members.map(m=>m.id),[3]);
+ const state=await call(1,'state');
+ assert.ok(state.members.some(m=>m.id===2&&m.archived_at&&!m.active));
+ assert.equal(state.availability[2],undefined);
+ assert.ok(!state.bookings.some(row=>row.member===2));
  assert.equal((await call(3,'state')).engagementTasks.length,1);
- await call(1,'profile?member=2',undefined,404);
- await call(1,'memberAccess',{member:2,active:true},404);
+ assert.ok((await call(1,'profile?member=2')).archived_at);
+ await call(1,'memberAccess',{member:2,active:true},409);
  await call(1,'members',{member:2,email:'new@example.com'},400);
- await call(1,'members',{name:deletion.confirmation,email:deletion.email});
+ await call(1,'members',{name:deletion.confirmation,email:deletion.email},409);
  await call(2,'state',undefined,401);
- assert.equal(db.prepare('SELECT firebase_uid FROM users WHERE email=?').get(deletion.email).firebase_uid,null);
+ assert.equal(db.prepare('SELECT firebase_uid FROM users WHERE email=?').get(deletion.email).firebase_uid,'old-google-id');
+ await call(1,'archiveMember',deletion);
+ assert.equal(db.prepare('SELECT archived_at FROM users WHERE id=2').get().archived_at,archived.archived_at);
  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
 });
 
 const timedTask={campaign:10,title:'Timed post',portal:'Instagram',targetUrl:'https://www.instagram.com/p/example/',
  submissionLimit:3,commentsPerId:1,members:[2,3],expiryMode:'hours',expiryHours:'25'};
 
-test('permanent removal deletes work, proof files and salary claims only for the removed member',async t=>{
+test('archiving preserves work, screenshot files, salary claims, and finance totals',async t=>{
  const {db,call}=await setup(t);
  await call(1,'engagementTask',timedTask);
  await call(1,'urgentTask',{...timedTask,kind:'link'});
@@ -109,28 +119,32 @@ test('permanent removal deletes work, proof files and salary claims only for the
   INSERT INTO team_mail(request_id,author,fingerprint,created,sender,reply_to,audience,recipients,subject,message,status)
    VALUES('notice',1,'unused','2026-11-01','mail','reply','Team',
    '[{"id":2,"name":"Riya Gupta","email":"riya@example.com"},{"id":3,"name":"Dev","email":"dev@example.com"}]','Test','Test','accepted');
-  UPDATE users SET email=NULL,active=0,mobile='1234567890',social_accounts='[]' WHERE id=2;
+  UPDATE users SET mobile='1234567890',social_accounts='[]' WHERE id=2;
  `);
  const before=await call(1,'finance?project=10');
  assert.equal(before.earned,1500);
  assert.equal(before.paid,750);
- await call(1,'deleteMember',{member:2,email:'',confirmation:'Riya Gupta'});
+ await call(1,'archiveMember',{member:2,email:'riya@example.com',confirmation:'Riya Gupta'});
  const state=await call(1,'state');
- assert.deepEqual(state.members.map(m=>m.id),[3]);
- assert.equal(db.prepare('SELECT id FROM users WHERE id=2').get(),undefined);
- assert.deepEqual(state.submissions.map(row=>row.member),[3]);
- assert.deepEqual(state.engagementSubmissions.map(row=>row.member),[3,3]);
- assert.deepEqual(state.claims,[]);
+ assert.ok(state.members.find(m=>m.id===2).archived_at);
+ assert.equal(state.members.find(m=>m.id===2).active,0);
+ assert.equal(db.prepare("SELECT COUNT(*) AS n FROM engagement_submissions WHERE cloud_id='file-2'").get().n,1);
+ assert.deepEqual(state.submissions.map(row=>row.member).sort(),[2,3]);
+ assert.deepEqual(state.engagementSubmissions.map(row=>row.member).sort(),[2,2,3,3]);
+ assert.ok(state.claims.some(row=>row.member===2||row.name==='Riya Gupta'));
+ await call(2,'state',undefined,401);
+ await call(1,'memberAccess',{member:2,active:true},409);
+ await call(1,'engagementTask',{...timedTask,members:[2]},400);
  for(const table of ['salary_months','salary_claim_months','salary_claims']){
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM '+table+' WHERE member=2').get().n,0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM '+table+' WHERE member=2').get().n,1);
  }
  assert.equal(db.prepare('SELECT paise FROM salary_months WHERE member=3').get().paise,750);
- assert.deepEqual(db.prepare('SELECT public_id FROM queued_files').all().map(r=>r.public_id),['file-2']);
+ assert.deepEqual(db.prepare('SELECT public_id FROM queued_files').all().map(r=>r.public_id),[]);
  const recipients=JSON.parse(db.prepare('SELECT recipients FROM team_mail').get().recipients);
- assert.deepEqual(recipients,[{name:'Deleted member',email:''},{id:3,name:'Dev',email:'dev@example.com'}]);
+ assert.deepEqual(recipients,[{id:2,name:'Riya Gupta',email:'riya@example.com'},{id:3,name:'Dev',email:'dev@example.com'}]);
  const finance=await call(1,'finance?project=10');
- assert.equal(finance.earned,750);
- assert.equal(finance.paid,0);
+ assert.equal(finance.earned,1500);
+ assert.equal(finance.paid,750);
  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
 });
 

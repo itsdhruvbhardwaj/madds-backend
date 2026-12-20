@@ -18,21 +18,23 @@ export function correctionOpen(proof,now=Date.now()){
  return proof?.status==='Changes requested'&&Number(proof.correction_until)>now;
 }
 
-// Count assignments across their lifetime, including tasks no longer in the task list.
+// Count required submission slots and review outcomes across each project's lifetime.
 export async function teamTaskSummaries(db,member){
  const summaries=new Map();
  const summary=campaign=>{
-  if(!summaries.has(campaign))summaries.set(campaign,{assigned:0,completed:0,changes:0,rejected:0});
+  if(!summaries.has(campaign))summaries.set(campaign,{assigned:0,completed:0,approved:0,changes:0,rejected:0});
   return summaries.get(campaign);
  };
  for(const task of await db.all('SELECT t.campaign,t.status FROM tasks t JOIN project_members m ON m.campaign=t.campaign AND m.member=t.member WHERE t.member=?',member)){
   const row=summary(task.campaign);
   row.assigned++;
-  if(task.status==='Approved')row.completed++;
+  if(['Submitted','Approved'].includes(task.status))row.completed++;
+  if(task.status==='Approved')row.approved++;
   if(task.status==='Changes requested')row.changes++;
   if(task.status==='Rejected')row.rejected++;
  }
  const posts=await db.all(`SELECT t.campaign,t.submission_limit,
+  COUNT(CASE WHEN s.status='Submitted' THEN 1 END) AS submitted,
   COUNT(CASE WHEN s.status='Approved' THEN 1 END) AS approved,
   COUNT(CASE WHEN s.status='Changes requested' THEN 1 END) AS changes,
   COUNT(CASE WHEN s.status='Rejected' THEN 1 END) AS rejected
@@ -42,10 +44,11 @@ export async function teamTaskSummaries(db,member){
   GROUP BY t.id,t.campaign,t.submission_limit`,member);
  for(const task of posts){
   const row=summary(task.campaign);
-  row.assigned++;
-  if(Number(task.approved)>=Math.max(1,task.submission_limit||1))row.completed++;
-  if(Number(task.changes))row.changes++;
-  if(Number(task.rejected))row.rejected++;
+  row.assigned+=Math.max(1,Number(task.submission_limit)||1);
+  row.completed+=Number(task.submitted)+Number(task.approved);
+  row.approved+=Number(task.approved);
+  row.changes+=Number(task.changes);
+  row.rejected+=Number(task.rejected);
  }
  return summaries;
 }

@@ -33,4 +33,6 @@ The PR API requires the `correction_until` columns on both submission tables. Be
 
 A change request grants at least 12 hours from review. Normal task access continues if the original window ends later. The PR API checks deadlines every minute and rejects outstanding requests once both the task window and the correction period have ended. Existing requests without a recorded review time receive 12 hours from the first check after upgrade. Stopped projects and paused tasks remain closed.
 
-Home counts are per member and cover assignments across the projects still assigned to them. A post task is complete when all its required proofs are approved. Tasks with recorded rejected proofs can also be complete after a successful retry.
+Home counts are per member and cover required submissions across assigned projects. Completed submissions are those submitted for review or approved. The completion rate divides completed submissions by required submissions. Approved, rejected and outstanding corrections are reported separately.
+
+The archived-member release adds a nullable `users.archived_at` column. Use the same controlled PR migration process when deploying it. Archival disables member access and retains assignments, submitted proofs, salary history and financial records.

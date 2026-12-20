@@ -12,9 +12,9 @@ const draft = {mobile:'+91 98765 43210',accounts:[account,{platform:'Instagram',
 function setup(t) {
  const db = new DatabaseSync(':memory:');
  t.after(()=>db.close());
- db.exec(`CREATE TABLE users(id INTEGER PRIMARY KEY,name TEXT,email TEXT,role TEXT,active INTEGER,mobile TEXT,social_accounts TEXT);
-  INSERT INTO users VALUES(1,'Admin','admin@example.com','admin',1,NULL,NULL),
-   (2,'Riya','riya@example.com','team',1,NULL,NULL),(3,'Sam','sam@example.com','team',1,NULL,NULL);`);
+ db.exec(`CREATE TABLE users(id INTEGER PRIMARY KEY,name TEXT,email TEXT,role TEXT,active INTEGER,mobile TEXT,social_accounts TEXT,archived_at TEXT);
+  INSERT INTO users VALUES(1,'Admin','admin@example.com','admin',1,NULL,NULL,NULL),
+   (2,'Riya','riya@example.com','team',1,NULL,NULL,NULL),(3,'Sam','sam@example.com','team',1,NULL,NULL,NULL);`);
  return {
   get:(sql,...args)=>db.prepare(sql).get(...args),
   run:(sql,...args)=>db.prepare(sql).run(...args)

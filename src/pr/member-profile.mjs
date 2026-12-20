@@ -14,7 +14,7 @@ export async function readProfile(db, viewer, member) {
  if (viewer.role!=='admin' && (viewer.role!=='team' || member!=null)) fail('You can only view your own profile.',403);
  const id = viewer.role==='admin' ? Number(member) : viewer.id;
  if (!Number.isSafeInteger(id) || id<1) fail('Choose a team member.');
- const row = await db.get("SELECT id,name,email,active,mobile,social_accounts FROM users WHERE id=? AND role='team'",id);
+ const row = await db.get("SELECT id,name,email,active,archived_at,mobile,social_accounts FROM users WHERE id=? AND role='team'",id);
  if (!row) fail('Team member unavailable.',404);
  const {social_accounts, ...identity} = row;
  return {...identity, mobile:row.mobile||'', accounts:JSON.parse(social_accounts||'[]'),
