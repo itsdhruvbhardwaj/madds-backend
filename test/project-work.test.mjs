@@ -447,6 +447,11 @@ test('Finance separates cash and approved costs, project shares of a paid month,
  await call(1,'markSalaryPaid',{id:db.prepare('SELECT claim_id FROM salary_claims').get().claim_id});
  const paid=await get();
  assert.deepEqual([paid.paid,paid.spent,paid.owed,paid.cash,paid.remaining],[250,10260,0,39775,39775]);
+ const all=await call(1,'finance?project=all');
+ assert.deepEqual([all.earned,all.paid,all.owed,all.received,all.expenses],[500,500,0,50035,10010]);
+ assert.deepEqual(all.costs.map(row=>[row.links,row.proofs,row.earned]),[[2,0,500]]);
+ assert.ok(all.entries.every(entry=>entry.campaign===10&&entry.project_name));
+ await call(2,'finance?project=all',undefined,403);
  assert.equal((await call(1,'finance?project=20')).received,0);
  await call(2,'voidTransaction',expense,403);
  await call(1,'voidTransaction',{...expense,campaign:20},409);
@@ -686,6 +691,8 @@ test('Finance filters member earnings at IST midnight and transactions by postin
  assert.deepEqual([daily.costs[0].links,daily.costs[0].proofs,daily.earned,daily.expenses,daily.remaining],[1,1,550,1000,-1550]);
  assert.equal(daily.entries.length,1);
  assert.equal((await call(1,'finance?project=10')).earned,1300);
+ const allDay=await call(1,'finance?project=all&day=2025-05-02');
+ assert.deepEqual([allDay.earned,allDay.expenses],[550,1000]);
  assert.equal((await call(1,'finance?project=10&day=2025-05-04')).costs.length,0);
  await call(1,'finance?project=10&day=2025-02-30',undefined,400);
 });
