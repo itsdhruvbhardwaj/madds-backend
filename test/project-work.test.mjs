@@ -659,6 +659,42 @@ test('link-only post tasks accept a platform URL without screenshot and allow co
  await call(1,'reviewEngagement',{submission,status:'Approved'});
 });
 
+test('requested corrections remain available after task expiry and close after the grace period',async t=>{
+ const {db,today,call}=await setup(t);
+ await call(1,'urgentTask',{...timedTask,kind:'link',members:[2]});
+ const {taskKey}=await call(1,'engagementTask',{campaign:10,title:'Reply',portal:'X / Twitter',
+  targetUrl:'https://x.com/example/status/123',startDate:today,endDate:today,submissionMode:'link_only',submissionLimit:1,members:[2]});
+ const linkTask=db.prepare('SELECT id FROM tasks WHERE member=2').get().id;
+ const postTask=db.prepare('SELECT id FROM engagement_tasks WHERE task_key=?').get(taskKey).id;
+ await call(2,'submit',{task:linkTask,link:'https://instagram.com/p/example1/'});
+ const {proof}=await call(2,'submitEngagement',{task:postTask,link:'https://x.com/example/status/456'});
+ const linkSubmission=db.prepare('SELECT id FROM submissions WHERE task=?').get(linkTask).id;
+ const before=Date.now();
+ await call(1,'review',{submission:linkSubmission,status:'Changes requested',feedback:'Correct link'});
+ await call(1,'reviewEngagement',{submission:proof.id,status:'Changes requested',feedback:'Correct link'});
+ for(const [table,id] of [['submissions',linkSubmission],['engagement_submissions',proof.id]]){
+  const deadline=db.prepare('SELECT correction_until FROM '+table+' WHERE id=?').get(id).correction_until;
+  assert.ok(deadline>=before+12*3600000&&deadline<=Date.now()+12*3600000);
+ }
+ db.exec("UPDATE tasks SET expires_at='2000-01-01T00:00:00Z'; UPDATE engagement_tasks SET expires_at='2000-01-01T00:00:00Z'");
+ const state=await call(2,'state');
+ assert.ok(state.tasks.some(row=>row.id===linkTask));
+ assert.ok(state.engagementTasks.some(row=>row.id===postTask));
+ await call(3,'editLink',{submission:linkSubmission,link:'https://instagram.com/p/example2/'},404);
+ await call(2,'editLink',{submission:linkSubmission,link:'https://instagram.com/p/example2/'});
+ await call(2,'editEngagement',{submission:proof.id,link:'https://x.com/example/status/789'});
+ for(const [table,id] of [['submissions',linkSubmission],['engagement_submissions',proof.id]]){
+  const row=db.prepare('SELECT status,correction_until FROM '+table+' WHERE id=?').get(id);
+  assert.equal(row.status,'Submitted');
+  assert.equal(row.correction_until,null);
+ }
+ await call(1,'review',{submission:linkSubmission,status:'Changes requested',feedback:'Correct again'});
+ await call(1,'reviewEngagement',{submission:proof.id,status:'Changes requested',feedback:'Correct again'});
+ db.exec('UPDATE submissions SET correction_until=1; UPDATE engagement_submissions SET correction_until=1');
+ await call(2,'editLink',{submission:linkSubmission,link:'https://instagram.com/p/example3/'},409);
+ await call(2,'editEngagement',{submission:proof.id,link:'https://x.com/example/status/999'},409);
+});
+
 test('X link-only proof works without a profile username and respects the member limit',async t=>{
  const {db,today,call}=await setup(t);
  const {taskKey}=await call(1,'engagementTask',{campaign:10,title:'Reply',portal:'X / Twitter',

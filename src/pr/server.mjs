@@ -12,6 +12,7 @@ import { readProfile, saveProfile, memberTaskStats } from './member-profile.mjs'
 import { mailSchema, mailHistory, sendTeamMail } from './team-mail.mjs';
 import { cleanRemovedMembers, deleteMember } from './member-removal.mjs';
 import { notifications } from './notifications.mjs';
+import {correctionDeadline,correctionOpen,expireCorrections,taskWindowEnd,teamTaskSummaries} from './task-corrections.mjs';
 
 const port = Number(process.env.PORT || process.env.PR_PORT || 5200);
 import {hosted,readOnly,migrate,verificationOnly} from '../shared/mode.mjs';
@@ -133,10 +134,12 @@ await db.transaction(async ()=>{
   WHEN (SELECT COUNT(*) FROM engagement_submissions s WHERE s.task=engagement_tasks.id)>COALESCE((SELECT daily_limit FROM portal_limits p WHERE p.campaign=engagement_tasks.campaign AND p.portal=engagement_tasks.portal),1)
   THEN (SELECT COUNT(*) FROM engagement_submissions s WHERE s.task=engagement_tasks.id)
   ELSE COALESCE((SELECT daily_limit FROM portal_limits p WHERE p.campaign=engagement_tasks.campaign AND p.portal=engagement_tasks.portal),1) END WHERE submission_limit IS NULL`);
- await ensureColumns('engagement_submissions',{ai_scan:'TEXT',ocr_review:'TEXT',comment_text:'TEXT',username:'TEXT',account_key:'TEXT',link:'TEXT',cloud_id:'TEXT',image_hash:'TEXT',approved_month:'TEXT',awarded_paise:'INTEGER'});
+ await ensureColumns('engagement_submissions',{ai_scan:'TEXT',ocr_review:'TEXT',comment_text:'TEXT',username:'TEXT',account_key:'TEXT',link:'TEXT',cloud_id:'TEXT',image_hash:'TEXT',approved_month:'TEXT',awarded_paise:'INTEGER',correction_until:'BIGINT'});
  await db.exec('CREATE INDEX IF NOT EXISTS comment_usage ON engagement_submissions(task,account_key)');
  await db.exec('CREATE INDEX IF NOT EXISTS proof_cloud_id ON engagement_submissions(cloud_id) WHERE cloud_id IS NOT NULL');
- await ensureColumns('submissions',{approved_month:'TEXT'});
+ await ensureColumns('submissions',{approved_month:'TEXT',correction_until:'BIGINT'});
+ await db.exec("CREATE INDEX IF NOT EXISTS submissions_correction_deadline ON submissions(correction_until) WHERE status='Changes requested'");
+ await db.exec("CREATE INDEX IF NOT EXISTS engagement_correction_deadline ON engagement_submissions(correction_until) WHERE status='Changes requested'");
  await db.exec('CREATE INDEX IF NOT EXISTS submissions_created ON submissions(created)');
  await db.exec('CREATE INDEX IF NOT EXISTS engagement_submissions_created ON engagement_submissions(created)');
  await db.exec('CREATE TABLE IF NOT EXISTS proof_cleanup(public_id TEXT PRIMARY KEY)');
@@ -491,7 +494,8 @@ function expired(task,now=Date.now()){
 function visibleTasks(rows,admin){
  if(admin)return rows;
  const now=Date.now();
- return rows.filter(task=>(!task.task_state||task.task_state==='Active')&&!expired(task,now));
+ return rows.filter(task=>(!task.task_state||task.task_state==='Active')&&
+  ((!expired(task,now)&&now<taskWindowEnd(task))||Number(task.correction_until)>now));
 }
 
 // A post has one assignment per member. Keep the assignment IDs referenced by proofs.
@@ -602,7 +606,7 @@ async function checkComment(data,user,editing){
  if(task.stopped)fail('This campaign has stopped accepting work.',409);
  if(task.task_state!=='Active')fail('This task is '+task.task_state.toLowerCase()+'. Submissions are closed.',409);
  const now=indiaDay();
- if((task.project_start&&now<task.project_start)||(task.project_end&&now>task.project_end)||(task.start_date&&now<task.start_date)||expired(task))fail('This task is outside its submission window.',409);
+ if(((task.project_start&&now<task.project_start)||(task.project_end&&now>task.project_end)||(task.start_date&&now<task.start_date)||expired(task))&&!correctionOpen(prior))fail('This task is outside its submission window.',409);
  if(!['Assigned','Changes requested','Submitted','Approved','Rejected'].includes(task.status))fail('This task is not open for submissions.',409);
  if(!task.assigned)fail('You are no longer assigned to this project.',403);
  const identity=commentIdentity(task,data.username,prior);
@@ -619,7 +623,7 @@ async function checkComment(data,user,editing){
 
 // Share the workspace projection so the save response never exposes storage credentials or private URLs.
 const proofQuery=`SELECT s.id,s.task,s.format,s.username,s.comment_text,s.ocr_review,s.ai_scan,
- COALESCE(s.link,CASE WHEN s.format='link' THEN s.evidence END) AS evidence,s.link,s.evidence_hash,s.status,s.feedback,s.created,
+ COALESCE(s.link,CASE WHEN s.format='link' THEN s.evidence END) AS evidence,s.link,s.evidence_hash,s.status,s.feedback,s.created,s.correction_until,
  t.task_key,t.deleted AS task_deleted,t.urgent_deadline,t.campaign,t.member,t.title,t.portal,t.target_url,t.due,t.submission_mode,
  t.status AS task_status,u.name,c.title AS "campaignTitle",
  EXISTS(SELECT 1 FROM engagement_submissions d JOIN engagement_tasks dt ON d.task=dt.id
@@ -785,7 +789,7 @@ const mutations = {
  async editEngagement(data,user){
   const {task,identity,prior:submission}=await checkComment(data,user,true);
   const proof=data.preparedProof;
-  await run("UPDATE engagement_submissions SET format=?,evidence=?,evidence_hash=?,link=?,cloud_id=?,image_hash=?,username=?,account_key=?,comment_text=?,ocr_review=?,ai_scan=?,status='Submitted',feedback='' WHERE id=?",proof.format,proof.evidence,proof.evidenceHash,proof.link,proof.cloudId,proof.imageHash,identity.username,identity.key,proof.comment,proof.review,proof.scan,submission.id);
+  await run("UPDATE engagement_submissions SET format=?,evidence=?,evidence_hash=?,link=?,cloud_id=?,image_hash=?,username=?,account_key=?,comment_text=?,ocr_review=?,ai_scan=?,status='Submitted',feedback='',correction_until=NULL WHERE id=?",proof.format,proof.evidence,proof.evidenceHash,proof.link,proof.cloudId,proof.imageHash,identity.username,identity.key,proof.comment,proof.review,proof.scan,submission.id);
   if(submission.cloud_id&&submission.cloud_id!==proof.cloudId)await enqueueCleanup(submission.cloud_id);
   await run("UPDATE engagement_tasks SET status='Submitted' WHERE id=? AND ?=(SELECT MAX(id) FROM engagement_submissions WHERE task=?)",submission.task,submission.id,submission.task);
   return savedProof(task,submission.id,submission);
@@ -819,10 +823,11 @@ const mutations = {
   if(submission.deleted&&data.status==='Changes requested')fail('Members cannot revise proofs for a deleted task.',409);
   const awarded=submission.status==='Approved'?(submission.awarded_paise??250):submission.pay_paise;
   await reviseApproval(submission.member,submission.status,data.status,submission.approved_month,awarded);
-  await run('UPDATE engagement_submissions SET status=?,feedback=?,approved_month=?,awarded_paise=? WHERE id=?',data.status,feedback,data.status==='Approved'?(submission.approved_month||indiaDay().slice(0,7)):null,data.status==='Approved'?awarded:null,submission.id);
+  const correctionUntil=correctionDeadline(data.status);
+  await run('UPDATE engagement_submissions SET status=?,feedback=?,approved_month=?,awarded_paise=?,correction_until=? WHERE id=?',data.status,feedback,data.status==='Approved'?(submission.approved_month||indiaDay().slice(0,7)):null,data.status==='Approved'?awarded:null,correctionUntil,submission.id);
   const latest=await get('UPDATE engagement_tasks SET status=(SELECT status FROM engagement_submissions WHERE task=? ORDER BY id DESC LIMIT 1) WHERE id=? RETURNING status',submission.task,submission.task);
   await notices.taskEvent('post',submission.task,'review','Submission '+data.status.toLowerCase());
-  return {ok:true,review:{id:submission.id,task:submission.task,status:data.status,feedback,taskStatus:latest.status}};
+  return {ok:true,review:{id:submission.id,task:submission.task,status:data.status,feedback,...(correctionUntil?{correction_until:correctionUntil}:{}),taskStatus:latest.status}};
  }, async deleteProject(data){
   const id=Number(data.campaign);
   const project=await get('SELECT title,demo FROM campaigns WHERE id=?',id);
@@ -912,7 +917,12 @@ const mutations = {
  async submit(data,user) {
   const task = await get('SELECT * FROM tasks WHERE id=? AND member=?',Number(data.task),user.id);
   if (!task) fail('Task unavailable.',404);
-  if(expired(task))fail('This task has expired.',409);
+  if(task.status==='Changes requested'){
+   const prior=await get('SELECT id FROM submissions WHERE task=? ORDER BY id DESC LIMIT 1',task.id);
+   if(!prior)fail('Submission unavailable.',404);
+   return mutations.editLink({submission:prior.id,link:data.link},user);
+  }
+  if(expired(task)||Date.now()>=taskWindowEnd(task))fail('This task has expired.',409);
   await requireRunning(task.campaign);
   if (!['Assigned','Changes requested'].includes(task.status)) fail('This task is not open for submissions.',409);
   const allocation=await durationAllocation(task.campaign,user.id);
@@ -922,7 +932,8 @@ const mutations = {
    if(!await scheduledRemaining(task.campaign,user.id,allocation))fail('Your available project work for today is complete. More links are scheduled across the project duration.',409);
   }
   const cap=await get('SELECT daily_limit FROM portal_limits WHERE campaign=? AND portal=?',task.campaign,task.portal);
-  const plan=await get('SELECT platform_plan FROM campaigns WHERE id=?',task.campaign);
+  const plan=await get('SELECT platform_plan,start_date,end_date FROM campaigns WHERE id=?',task.campaign);
+  if((plan.start_date&&indiaDay()<plan.start_date)||(plan.end_date&&indiaDay()>plan.end_date))fail('This project is outside its submission window.',409);
   const membership=await get('SELECT platforms FROM project_members WHERE campaign=? AND member=?',task.campaign,user.id);
   if(!membership)fail("You are no longer assigned to this project.",403);
   if(!task.urgent_deadline&&membership?.platforms&&!JSON.parse(membership.platforms).includes(task.portal))fail('This platform is not assigned to you on this project.',403);
@@ -936,7 +947,7 @@ const mutations = {
   await run("UPDATE tasks SET status='Submitted' WHERE id=?",task.id);
  },
  async submitProject(data,user) {
-  let task=await get("SELECT id FROM tasks WHERE campaign=? AND member=? AND portal=? AND urgent_deadline IS NULL AND status IN ('Assigned','Changes requested') ORDER BY CASE status WHEN 'Changes requested' THEN 0 ELSE 1 END,due,id LIMIT 1",Number(data.project),user.id,field(data.portal,'Portal'));
+  let task=await get("SELECT id FROM tasks t WHERE campaign=? AND member=? AND portal=? AND urgent_deadline IS NULL AND status IN ('Assigned','Changes requested') AND (due>=? OR (status='Changes requested' AND EXISTS(SELECT 1 FROM submissions s WHERE s.task=t.id AND s.status='Changes requested' AND s.correction_until>?))) ORDER BY CASE status WHEN 'Changes requested' THEN 0 ELSE 1 END,due,id LIMIT 1",Number(data.project),user.id,field(data.portal,'Portal'),indiaDay(),Date.now());
   if(!task && await get('SELECT c.id FROM campaigns c JOIN project_members m ON m.campaign=c.id JOIN portal_limits p ON p.campaign=c.id WHERE c.id=? AND c.platform_plan=1 AND m.member=? AND p.portal=?',Number(data.project),user.id,data.portal)){
    task=await get('INSERT INTO tasks(campaign,member,title,portal,due) VALUES(?,?,?,?,?) RETURNING id',Number(data.project),user.id,'Monthly platform submission',data.portal,indiaDay());
   }
@@ -944,9 +955,10 @@ const mutations = {
   await mutations.submit({task:task.id,link:data.link},user);
  },
  async editLink(data,user) {
-  const submission=await get('SELECT s.id,s.task,s.status,t.status AS task_status,t.portal,t.campaign,t.urgent_deadline,t.expires_at FROM submissions s JOIN tasks t ON t.id=s.task WHERE s.id=? AND t.member=?',Number(data.submission),user.id);
+  const submission=await get('SELECT s.id,s.task,s.status,s.correction_until,t.status AS task_status,t.portal,t.campaign,t.urgent_deadline,t.expires_at,t.due,c.stopped,c.end_date AS project_end,EXISTS(SELECT 1 FROM project_members m WHERE m.campaign=t.campaign AND m.member=t.member) AS assigned FROM submissions s JOIN tasks t ON t.id=s.task JOIN campaigns c ON c.id=t.campaign WHERE s.id=? AND t.member=?',Number(data.submission),user.id);
   if(!submission)fail('Submission unavailable.',404);
-  if(expired(submission))fail('This task has expired.',409);
+  if(submission.stopped||!submission.assigned)fail('This project is no longer open for submissions.',409);
+  if((expired(submission)||Date.now()>=taskWindowEnd(submission))&&!correctionOpen(submission))fail('This task has expired.',409);
   if(!['Submitted','Changes requested','Rejected'].includes(submission.status)||submission.task_status!==submission.status)fail('This submission is no longer editable.',409);
   const latest=await get('SELECT id FROM submissions WHERE task=? ORDER BY id DESC LIMIT 1',submission.task);
   if(submission.status==='Rejected'){
@@ -959,7 +971,7 @@ const mutations = {
   const link=field(data.link,'Live URL',1800);
   const canonical=canonicalize(link,submission.portal);
   await checkDuplicate(canonical,submission.id);
-  await run("UPDATE submissions SET link=?,canonical=?,status='Submitted',feedback='' WHERE id=?",link,canonical,submission.id);
+  await run("UPDATE submissions SET link=?,canonical=?,status='Submitted',feedback='',correction_until=NULL WHERE id=?",link,canonical,submission.id);
   if(submission.status!=='Submitted')await run("UPDATE tasks SET status='Submitted' WHERE id=?",submission.task);
  },
  async saveDraft(data,user){
@@ -1000,10 +1012,11 @@ const mutations = {
   if (data.status===submission.status) fail('Choose a different status.',409);
   const feedback = data.status === 'Approved' ? '' : field(data.feedback,'Feedback',1500);
   await reviseApproval(submission.member,submission.status,data.status,submission.approved_month);
-  await run('UPDATE submissions SET status=?,feedback=?,approved_month=? WHERE id=?',data.status,feedback,data.status==='Approved'?(submission.approved_month||indiaDay().slice(0,7)):null,submission.id);
+  const correctionUntil=correctionDeadline(data.status);
+  await run('UPDATE submissions SET status=?,feedback=?,approved_month=?,correction_until=? WHERE id=?',data.status,feedback,data.status==='Approved'?(submission.approved_month||indiaDay().slice(0,7)):null,correctionUntil,submission.id);
   await run('UPDATE tasks SET status=? WHERE id=?',data.status,submission.task);
   await notices.taskEvent('link',submission.task,'review','Submission '+data.status.toLowerCase());
-  return {ok:true,review:{id:submission.id,task:submission.task,status:data.status,feedback,taskStatus:data.status}};
+  return {ok:true,review:{id:submission.id,task:submission.task,status:data.status,feedback,...(correctionUntil?{correction_until:correctionUntil}:{}),taskStatus:data.status}};
  },
 };
 const handleRequest = (async (req,res) => {
@@ -1199,6 +1212,7 @@ const handleRequest = (async (req,res) => {
    const today=indiaDay();
    const month=today.slice(0,7);
    const scope = admin ? [] : [user.id];
+   const teamSummaries=admin?null:await teamTaskSummaries(db,user.id);
    const usage=new Map();
    if(!admin){
     const start=sqlTime(Date.parse(today+'T00:00:00Z')-indiaOffset);
@@ -1255,11 +1269,11 @@ const handleRequest = (async (req,res) => {
       personal={target:rows.find(r=>r.member===user.id)?.allocation??target,approved:Number(mine.approved)};
       if(duration)personal.availableToday=await scheduledRemaining(project.id,user.id,await durationAllocation(project.id,user.id));
      }
-     return {...project,taskBased,personal,memberPlans:admin?Object.fromEntries(rows.map(r=>[r.member,{target:r.allocation,joined:r.joined_on,platforms:r.platforms?JSON.parse(r.platforms):null}])):undefined,roster:admin?roster:undefined,portalLimits,remaining,usedToday,monthlyTarget:goal?.target??null,monthlyRequired:Number(goal?.target??counts.total),monthlyApproved:Number(counts.approved)};
+     return {...project,taskBased,personal,teamMetrics:admin?undefined:(teamSummaries.get(project.id)||{assigned:0,completed:0,changes:0,rejected:0}),memberPlans:admin?Object.fromEntries(rows.map(r=>[r.member,{target:r.allocation,joined:r.joined_on,platforms:r.platforms?JSON.parse(r.platforms):null}])):undefined,roster:admin?roster:undefined,portalLimits,remaining,usedToday,monthlyTarget:goal?.target??null,monthlyRequired:Number(goal?.target??counts.total),monthlyApproved:Number(counts.approved)};
     })),
-    tasks:visibleTasks(await all('SELECT t.*,c.client,c.title AS "campaignTitle",c.brief,u.name FROM tasks t JOIN campaigns c ON t.campaign=c.id JOIN users u ON t.member=u.id '+(admin?'':'WHERE t.member=? ')+'ORDER BY t.id DESC',...scope),admin),
+    tasks:visibleTasks(await all("SELECT t.*,c.client,c.title AS \"campaignTitle\",c.brief,u.name,(SELECT MAX(s.correction_until) FROM submissions s WHERE s.task=t.id AND s.status='Changes requested') AS correction_until FROM tasks t JOIN campaigns c ON t.campaign=c.id JOIN users u ON t.member=u.id "+(admin?'':'WHERE t.member=? ')+'ORDER BY t.id DESC',...scope),admin),
     submissions:await all('SELECT s.*,t.campaign,t.title,t.portal,t.member,c.title AS "campaignTitle", '+(admin?'EXISTS(SELECT 1 FROM submissions d WHERE d.canonical=s.canonical AND d.task<>s.task)':'FALSE')+' AS duplicate FROM submissions s JOIN tasks t ON t.id=s.task JOIN campaigns c ON c.id=t.campaign '+(admin?'':'WHERE t.member=? ')+'ORDER BY s.id DESC',...scope),
-    engagementTasks:visibleTasks(await all('SELECT t.*,COALESCE(t.pay_paise,c.pay_paise,250) AS effective_pay_paise,c.title AS "campaignTitle",u.name FROM engagement_tasks t JOIN campaigns c ON t.campaign=c.id JOIN users u ON t.member=u.id WHERE t.deleted=0 '+(admin?'':'AND t.member=? ')+'ORDER BY t.id DESC',...scope),admin),
+    engagementTasks:visibleTasks(await all("SELECT t.*,COALESCE(t.pay_paise,c.pay_paise,250) AS effective_pay_paise,c.title AS \"campaignTitle\",u.name,(SELECT MAX(s.correction_until) FROM engagement_submissions s WHERE s.task=t.id AND s.status='Changes requested') AS correction_until FROM engagement_tasks t JOIN campaigns c ON t.campaign=c.id JOIN users u ON t.member=u.id WHERE t.deleted=0 "+(admin?'':'AND t.member=? ')+'ORDER BY t.id DESC',...scope),admin),
     engagementSubmissions:await all(proofQuery+(admin?'':'WHERE t.member=? ')+'ORDER BY s.id DESC',...scope),
     serverTime:Date.now()
    });
@@ -1347,13 +1361,16 @@ async function migrateProof(){
 }
 if(!readOnly && process.env.RUN_PROOF_JOBS==='true')setInterval(migrateProof,60000).unref();
 
-await get('SELECT users.firebase_uid,oauth_sessions.absolute_expiry,campaigns.title FROM users,oauth_sessions,campaigns LIMIT 0');
+await get('SELECT users.firebase_uid,oauth_sessions.absolute_expiry,campaigns.title,submissions.correction_until,engagement_submissions.correction_until FROM users,oauth_sessions,campaigns,submissions,engagement_submissions LIMIT 0');
 ready=true;
 startup('Database ready');
 console.log('PR API listening on '+port);
 if(notices){
  const sendPending=()=>notices.drain();
- const checkDeadlines=()=>db.transaction(()=>notices.reminders()).then(sendPending).catch(()=>console.warn('Notification reminders pending.'));
+ const checkDeadlines=()=>db.transaction(async()=>{
+  await expireCorrections(db,notices);
+  await notices.reminders();
+ }).then(sendPending).catch(()=>console.warn('Task deadlines or notification reminders pending.'));
  void checkDeadlines();
  setInterval(sendPending,10000).unref();
  setInterval(checkDeadlines,60000).unref();

@@ -26,3 +26,11 @@ Check /health on each API and run a separate login check through each portal. A 
 On Render the default READ_ONLY_MODE=true allows only GET /health and GET /api/firebase-config. A startup probe checks required tables and columns. PostgreSQL queries run in read-only transactions. User traffic, migrations and jobs are blocked. Configure DATABASE_URL and Firebase for both, and PR_ADMIN_EMAILS and PR_ORIGIN for PR. Use node src/pr/server.mjs and node src/client/server.mjs directly.
 
 READ_ONLY_MODE=false is a deliberate activation step after verification. RUN_MIGRATIONS defaults to false on Render even after activation. Only enable migrations during a planned migration. Keep RUN_INSTAGRAM_SYNC and RUN_PROOF_JOBS disabled while legacy instances own those jobs.
+
+## Socials correction deadlines
+
+The PR API requires the `correction_until` columns on both submission tables. Before releasing this version, back up the database and run the existing migration with `READ_ONLY_MODE=false` and `RUN_MIGRATIONS=true` on one controlled instance. Return `RUN_MIGRATIONS` to false after it succeeds. The startup check requires these columns.
+
+A change request grants at least 12 hours from review. Normal task access continues if the original window ends later. The PR API checks deadlines every minute and rejects outstanding requests once both the task window and the correction period have ended. Existing requests without a recorded review time receive 12 hours from the first check after upgrade. Stopped projects and paused tasks remain closed.
+
+Home counts are per member and cover assignments across the projects still assigned to them. A post task is complete when all its required proofs are approved. Tasks with recorded rejected proofs can also be complete after a successful retry.
