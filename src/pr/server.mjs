@@ -1,7 +1,7 @@
 import {fail,field,emailField,googleIdentity,body,json,firebase,configured} from '../shared/http.mjs';
 import {openDatabase} from '../shared/database.mjs';
 import {allowedOrigin} from '../shared/origin.mjs';
-import { uploadProof,destroyProof } from './proof-storage.mjs';
+import { uploadProof,destroyProof,optimizedProof } from './proof-storage.mjs';
 import { createServer } from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
 import { financeSchema, projectFinance, recordTransaction, voidTransaction } from './finance.mjs';
@@ -10,7 +10,7 @@ import { scanEnabled, scanProof } from './proof-scan.mjs';
 import { accountKey, commentOptions, commentIdentity, commentLimit, checkLimitChange } from './comment-accounts.mjs';
 import { readProfile, saveProfile, memberTaskStats } from './member-profile.mjs';
 import { mailSchema, mailHistory, sendTeamMail } from './team-mail.mjs';
-import { archiveMember, cleanRemovedMembers, deleteMember } from './member-removal.mjs';
+import { archiveMember, restoreMember, cleanRemovedMembers, deleteMember } from './member-removal.mjs';
 import { notifications } from './notifications.mjs';
 import {correctionDeadline,correctionOpen,expireCorrections,taskWindowEnd,teamTaskSummaries} from './task-corrections.mjs';
 
@@ -21,9 +21,20 @@ const started=Date.now();
 function startup(stage){
  console.log('[startup] '+stage+' ('+(Date.now()-started)+'ms)');
 }
+// Bound simultaneous large multipart buffers and decoded images on small instances.
+let largeUploads=0;
 const server=createServer((req,res)=>{
  if(ready){
   if(verificationOnly(req,res,'pr'))return;
+  if(req.headers['content-type']?.startsWith('multipart/form-data')&&
+   !(Number(req.headers['content-length'])<=3*1024*1024)){
+   if(largeUploads>=2){
+    req.resume();
+    return json(res,429,{error:'Large screenshot uploads are busy. Please retry shortly.'});
+   }
+   largeUploads++;
+   return handleRequest(req,res).finally(()=>{largeUploads--;});
+  }
   return handleRequest(req,res);
  }
  res.writeHead(503,{'Content-Type':'application/json','Cache-Control':'no-store','Retry-After':'5'});
@@ -281,7 +292,7 @@ async function engagementProof(task,data,identity,previous){
   : typeof newImage==='string'&&newImage.match(/^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/);
  if(!match)fail('Upload a PNG, JPG, or WebP screenshot.');
  const bytes=file?Buffer.from(await newImage.arrayBuffer()):Buffer.from(match[2],'base64');
- if(!bytes.length||bytes.length>2*1024*1024)fail('Screenshot must be 2 MB or smaller.');
+ if(!bytes.length||bytes.length>15*1024*1024)fail('Screenshot must be 15 MB or smaller.');
  const signatures={png:bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])),jpeg:bytes[0]===255&&bytes[1]===216&&bytes[2]===255,webp:bytes.toString('ascii',0,4)==='RIFF'&&bytes.toString('ascii',8,12)==='WEBP'};
  if(!signatures[match[1]])fail('The uploaded file does not match its image type.');
  const imageHash=createHash('sha256').update(bytes).digest('hex');
@@ -297,7 +308,7 @@ async function engagementProof(task,data,identity,previous){
  // Check before storage and outside the write transaction. Only a clear mismatch blocks a proof.
  const scan=task.portal==='Instagram'&&scanEnabled?await scanProof({bytes,member:task.member,username:identity.username,platform:task.portal}):null;
  requireMatchingAuthor(scan?.status);
- const asset=await uploadProof(task.campaign,file?newImage:new Blob([bytes],{type:'image/'+match[1]}));
+ const asset=await uploadProof(task.campaign,await optimizedProof(bytes));
  data.createdAssets.push(asset.id);
  return {format:mode,evidence:asset.url,evidenceHash:imageHash,imageHash,cloudId:asset.id,link,comment:scan?.comment??null,review:null,scan:scan?.status??null};
 }
@@ -693,6 +704,7 @@ const mutations = {
  deleteMember(data){
   return deleteMember(db,data);
  },
+ restoreMember(data){return restoreMember(db,data);},
  archiveMember(data){
   return archiveMember(db,data);
  },

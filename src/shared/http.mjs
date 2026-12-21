@@ -41,7 +41,7 @@ async function body(req,allowScreenshot=false) {
  let size=0;
  for await (const chunk of req.iterator({ destroyOnReturn:false })) {
   size+=chunk.length;
-  if (size>3000000) { req.resume(); fail('Request is too large. Screenshot files must be 2 MB or smaller.',413); }
+  if (size>(multipart?15*1024*1024+65536:3000000)) { req.resume(); fail(multipart?'Screenshot must be 15 MB or smaller.':'Request is too large.',413); }
   chunks.push(chunk);
  }
  const data=Buffer.concat(chunks,size);

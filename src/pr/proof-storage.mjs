@@ -1,3 +1,4 @@
+import sharp from 'sharp';
 import { createHash, randomUUID } from 'node:crypto';
 
 function config(){
@@ -38,11 +39,21 @@ async function request(action,params,file){
  return response.json();
 }
 let fixedFolders=false;
+// Encode directly from the verified source. Avoid a second lossy Cloudinary transform.
+export async function optimizedProof(bytes){
+ const source=sharp(bytes,{limitInputPixels:16000000,failOn:'error'}).rotate()
+  .resize(3200,3200,{fit:'inside',withoutEnlargement:true});
+ const encode=quality=>source.clone().webp({quality,effort:4,smartSubsample:true}).toBuffer();
+ let output=await encode(92);
+ if(output.length>500*1024)output=await encode(86);
+ return new Blob([output],{type:'image/webp'});
+}
+
 export async function uploadProof(project,image){
  const folder='madds-pr/project-'+project;
  const id=folder+'/'+randomUUID();
  const file=image instanceof Blob?image:new Blob([Buffer.from(image.slice(image.indexOf(',')+1),'base64')],{type:image.slice(5,image.indexOf(';'))});
- const params={public_id:id,overwrite:'false',format:'webp',transformation:'c_limit,w_1920,h_1920,q_82'};
+ const params={public_id:id,overwrite:'false',...(image instanceof Blob&&image.type==='image/webp'?{}:{format:'webp',transformation:'c_limit,w_1920,h_1920,q_82'})};
  const sendFolder=!fixedFolders;
  let result;
  try{

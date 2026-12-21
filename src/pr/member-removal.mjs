@@ -20,6 +20,17 @@ export async function archiveMember(db,data,{requireRevoked=false}={}){
  await archiveAccount(db,id);
 }
 
+export async function restoreMember(db,data){
+ if(![data.archived_at,data.confirmation,data.email].every(value=>typeof value==='string')){
+  throw Object.assign(new Error('Check the archived member details.'),{status:409});
+ }
+ const result=await db.run(`UPDATE users SET archived_at=NULL,
+  active=CASE WHEN COALESCE(email,'')='' THEN 0 ELSE 1 END
+  WHERE id=? AND role='team' AND archived_at=? AND name=? AND COALESCE(email,'')=?`,
+  Number(data.member),data.archived_at,data.confirmation,data.email);
+ if(!result.changes)throw Object.assign(new Error('Refresh the archived directory and check the member details.'),{status:409});
+}
+
 // Older frontend versions may still call deleteMember. Preserve their records
 // by treating that request as an archive, with the previous access requirement.
 export async function deleteMember(db,data){

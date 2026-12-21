@@ -4,6 +4,7 @@ import { similarInstagramHandle } from './comment-text.mjs';
 
 export const scanEnabled=Boolean(process.env.OPENROUTER_API_KEY?.trim());
 const model=process.env.OPENROUTER_MODEL?.trim()||'google/gemini-3.1-flash-lite';
+const fallback=process.env.OPENROUTER_FALLBACK_MODEL?.trim()||'google/gemini-3-flash-preview';
 const schema={
  type:'object',additionalProperties:false,required:['comments'],
  properties:{comments:{type:'array',items:{
@@ -50,9 +51,29 @@ export async function scanProof({bytes,member,username,platform},send=fetch){
  usage.set(member,record);
  active++;
  try{
-  // Strip image metadata. The original proof in storage stays untouched.
-  const image=await sharp(bytes,{limitInputPixels:16000000}).rotate()
-   .resize(1600,2400,{fit:'inside',withoutEnlargement:true}).webp({lossless:true}).toBuffer();
+  const original=sharp(bytes,{limitInputPixels:16000000}).rotate()
+   .resize(3200,3200,{fit:'inside',withoutEnlargement:true});
+  const image=await original.clone().webp({lossless:true,effort:2}).toBuffer();
+  const first=await read(image,model);
+  if(first.status==='matched'||first.status==='unavailable')return first;
+  const enhanced=await original.clone().normalise().sharpen({sigma:0.8})
+   .webp({lossless:true,effort:2}).toBuffer();
+  const second=await read(enhanced,model);
+  if(second.status==='matched')return second;
+  if(second.status==='unavailable'||fallback===model)return {status:'uncertain'};
+  const third=await read(image,fallback);
+  if(third.status==='matched')return third;
+  // Missing text alone is insufficient. Require agreement on the visible authors.
+  return first.status==='not_found'&&second.status==='not_found'&&third.status==='not_found'&&
+   first.authors===second.authors&&first.authors===third.authors
+   ?{status:'not_found'}:{status:'uncertain'};
+ }catch{
+  console.warn('Proof scan unavailable. Manual review required.');
+  return {status:'unavailable'};
+ }finally{active--;}
+
+ async function read(image,model){
+  if(image.length>8*1024*1024)return {status:'unavailable'};
   const response=await send('https://openrouter.ai/api/v1/chat/completions',{
    method:'POST',signal:AbortSignal.timeout(20000),redirect:'error',
    headers:{Authorization:'Bearer '+process.env.OPENROUTER_API_KEY,'Content-Type':'application/json'},
@@ -68,9 +89,9 @@ export async function scanProof({bytes,member,username,platform},send=fetch){
   if(!response.ok)throw new Error();
   const choice=(await response.json()).choices?.[0];
   if(choice?.finish_reason!=='stop')throw new Error();
-  return matchComment(JSON.parse(choice.message.content).comments,username,platform);
- }catch{
-  console.warn('Proof scan unavailable. Manual review required.');
-  return {status:'unavailable'};
- }finally{active--;}
+  const rows=JSON.parse(choice.message.content).comments;
+  const result=matchComment(rows,username,platform);
+  if(result.status==='not_found')result.authors=JSON.stringify(rows.map(row=>accountKey(row.author)).sort());
+  return result;
+ }
 }

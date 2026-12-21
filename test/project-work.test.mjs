@@ -48,6 +48,12 @@ test('startup archives old removed profiles and retains active and restorable me
  assert.ok(state.members.some(m=>m.id===41&&m.active===0&&m.archived_at));
  assert.ok(state.members.some(m=>m.id===42&&m.active===0));
  assert.ok(state.members.some(m=>m.id===43&&m.email===null));
+ const restore={member:41,confirmation:'Removed',email:'',archived_at:state.members.find(m=>m.id===41).archived_at};
+ assert.equal((await api(1,'restoreMember',restore)).status,200);
+ const legacy=db.prepare('SELECT active,archived_at FROM users WHERE id=41').get();
+ assert.equal(legacy.active,0);
+ assert.equal(legacy.archived_at,null);
+ assert.equal((await api(1,'memberAccess',{member:41,active:true})).status,409);
  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
 });
 
@@ -145,6 +151,22 @@ test('archiving preserves work, screenshot files, salary claims, and finance tot
  const finance=await call(1,'finance?project=10');
  assert.equal(finance.earned,1500);
  assert.equal(finance.paid,750);
+ const restore={member:2,email:'riya@example.com',confirmation:'Riya Gupta',archived_at:state.members.find(m=>m.id===2).archived_at};
+ await call(3,'restoreMember',restore,403);
+ await call(1,'restoreMember',{...restore,email:'wrong@example.com'},409);
+ await call(1,'restoreMember',restore);
+ await call(1,'restoreMember',restore,409);
+ await call(2,'state',undefined,401);
+ const restored=await call(1,'state');
+ const account=restored.members.find(m=>m.id===2);
+ assert.equal(account.active,1);
+ assert.equal(account.archived_at,null);
+ assert.equal(account.email,restore.email);
+ assert.deepEqual(restored.engagementSubmissions.map(s=>s.id).sort(),state.engagementSubmissions.map(s=>s.id).sort());
+ assert.equal(db.prepare("SELECT COUNT(*) AS n FROM engagement_submissions WHERE cloud_id='file-2'").get().n,1);
+ const after=await call(1,'finance?project=10');
+ assert.equal(after.earned,finance.earned);
+ assert.equal(after.paid,finance.paid);
  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
 });
 
@@ -262,13 +284,14 @@ test('binary proof uploads require a saved account and return the saved workspac
  const task=db.prepare('SELECT id FROM engagement_tasks WHERE member=2 AND task_key=?').get(taskKey).id;
  await call(2,'saveProfile',{mobile:'',accounts:[{platform:'Instagram',username:'@Demo'},{platform:'Instagram',username:'Other'}]});
  const form=new FormData();
- const image=Buffer.from((await screenshot('Demo')).split(',')[1],'base64');
+ const image=await sharp({create:{width:1170,height:2532,channels:3,background:'white'}}).png({compressionLevel:0}).toBuffer();
+ assert.ok(image.length>2*1024*1024);
  form.set('task',String(task));
  form.set('username','@Demo');
  form.set('preparedProof','forged');
  form.set('screenshotFile',new Blob([image],{type:'image/jpeg'}),'proof.jpg');
  await call(2,'submitEngagement',form,400);
- form.set('screenshotFile',new Blob([Buffer.alloc(2*1024*1024+1)],{type:'image/png'}),'proof.png');
+ form.set('screenshotFile',new Blob([Buffer.alloc(15*1024*1024+1)],{type:'image/png'}),'proof.png');
  await call(2,'submitEngagement',form,400);
  form.set('screenshotFile',new Blob([image],{type:'image/png'}),'proof.png');
  await call(2,'saveProfile',form,415);
