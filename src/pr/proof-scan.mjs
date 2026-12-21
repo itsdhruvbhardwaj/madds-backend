@@ -38,15 +38,25 @@ export function matchComment(rows,username,platform){
  return {status:'matched',comment:matches[0].text.trim()};
 }
 
+function logScan(fields){
+ console.info('[proof-scan]',JSON.stringify(fields));
+}
+
 let active=0;
 const usage=new Map();
-export async function scanProof({bytes,member,username,platform},send=fetch){
+export async function scanProof({bytes,member,username,platform},send=fetch,log=logScan){
  if(platform!=='Instagram')return null;
- if(active>=4)return {status:'unavailable'};
+ const scanId=crypto.randomUUID();
+ function stop(reason){
+  log({scanId,stage:'verification',status:'unavailable',reason});
+  return {status:'unavailable'};
+ }
+ if(!scanEnabled&&send===fetch)return stop('missing_key');
+ if(active>=4)return stop('busy');
  const now=Date.now();
  for(const [id,record] of usage)if(record.until<=now)usage.delete(id);
  const record=usage.get(member)||{until:now+60000,count:0};
- if(record.count>=10)return {status:'unavailable'};
+ if(record.count>=10)return stop('rate_limit');
  record.count++;
  usage.set(member,record);
  active++;
@@ -54,26 +64,47 @@ export async function scanProof({bytes,member,username,platform},send=fetch){
   const original=sharp(bytes,{limitInputPixels:16000000}).rotate()
    .resize(3200,3200,{fit:'inside',withoutEnlargement:true});
   const image=await original.clone().webp({lossless:true,effort:2}).toBuffer();
-  const first=await read(image,model);
-  if(first.status==='matched'||first.status==='unavailable')return first;
-  const enhanced=await original.clone().normalise().sharpen({sigma:0.8})
-   .webp({lossless:true,effort:2}).toBuffer();
-  const second=await read(enhanced,model);
-  if(second.status==='matched')return second;
-  if(second.status==='unavailable'||fallback===model)return {status:'uncertain'};
-  const third=await read(image,fallback);
-  if(third.status==='matched')return third;
-  // Missing text alone is insufficient. Require agreement on the visible authors.
-  return first.status==='not_found'&&second.status==='not_found'&&third.status==='not_found'&&
-   first.authors===second.authors&&first.authors===third.authors
-   ?{status:'not_found'}:{status:'uncertain'};
+  if(image.length>8*1024*1024)return stop('image_too_large');
+  let result=await attempt(image,model,'primary','initial');
+  if(result.status==='matched')return result;
+  if(result.status!=='unavailable'){
+   try{
+    const enhanced=await original.clone().normalise().sharpen({sigma:0.8})
+     .webp({lossless:true,effort:2}).toBuffer();
+    result=await attempt(enhanced,model,'enhanced',result.status);
+   }catch{
+    log({scanId,stage:'enhanced',status:'unavailable',reason:'processing_error'});
+    result={status:'unavailable'};
+   }
+   if(result.status==='matched')return result;
+  }
+  if(fallback===model)return stop('duplicate_fallback_model');
+  return await attempt(image,fallback,'fallback',result.status);
  }catch{
-  console.warn('Proof scan unavailable. Manual review required.');
-  return {status:'unavailable'};
+  return stop('processing_error');
  }finally{active--;}
 
- async function read(image,model){
-  if(image.length>8*1024*1024)return {status:'unavailable'};
+ async function attempt(image,model,stage,reason){
+  const start=Date.now();
+  const info={scanId,stage,model,reason};
+  if(image.length>8*1024*1024){
+   log({...info,status:'unavailable',error:'image_too_large'});
+   return {status:'unavailable'};
+  }
+  log({...info,status:'request'});
+  try{
+   const result=await read(image,model,info);
+   log({...info,status:result.status,ms:Date.now()-start});
+   return result;
+  }catch(error){
+   const failure=error.name==='TimeoutError'?'timeout':info.http===undefined?'network':
+    info.http!==200?'provider_error':'invalid_response';
+   log({...info,status:'unavailable',error:failure,ms:Date.now()-start});
+   return {status:'unavailable'};
+  }
+ }
+
+ async function read(image,model,info){
   const response=await send('https://openrouter.ai/api/v1/chat/completions',{
    method:'POST',signal:AbortSignal.timeout(20000),redirect:'error',
    headers:{Authorization:'Bearer '+process.env.OPENROUTER_API_KEY,'Content-Type':'application/json'},
@@ -86,12 +117,16 @@ export async function scanProof({bytes,member,username,platform},send=fetch){
     ]
    })
   });
+  info.http=response.status;
   if(!response.ok)throw new Error();
-  const choice=(await response.json()).choices?.[0];
+  const payload=await response.json();
+  if(typeof payload.id==='string'&&/^gen-[a-zA-Z0-9-]{1,100}$/.test(payload.id))info.generation=payload.id;
+  if(typeof payload.model==='string'&&/^[a-zA-Z0-9./:_-]{1,120}$/.test(payload.model))info.servedModel=payload.model;
+  const choice=payload.choices?.[0];
   if(choice?.finish_reason!=='stop')throw new Error();
   const rows=JSON.parse(choice.message.content).comments;
   const result=matchComment(rows,username,platform);
-  if(result.status==='not_found')result.authors=JSON.stringify(rows.map(row=>accountKey(row.author)).sort());
+  if(result.status==='unavailable')throw new Error();
   return result;
  }
 }

@@ -46,11 +46,12 @@ export async function voidTransaction(db,viewer,data,today){
  if(!result.changes)fail('That entry is unavailable or already voided.',409);
 }
 
-export async function projectFinance(db,viewer,value,day=null){
+export async function projectFinance(db,viewer,value,day=null,month=null){
+ if(month!==null&&(day!==null||!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)))fail('Choose a valid salary month.');
  if(day!==null&&(!/^\d{4}-\d{2}-\d{2}$/.test(day)||!Number.isFinite(Date.parse(day))||new Date(day).toISOString().slice(0,10)!==day))fail('Choose a valid expense date.');
  // Submission timestamps are stored as UTC text. Compare against the half-open IST day.
- const bounds=day?[0,86400000].map(offset=>new Date(Date.parse(day)-19800000+offset).toISOString().slice(0,19).replace('T',' ')):[];
- const workDate=day?' AND s.created>=? AND s.created<?':'';
+ const bounds=month?[month]:day?[0,86400000].map(offset=>new Date(Date.parse(day)-19800000+offset).toISOString().slice(0,19).replace('T',' ')):[];
+ const workDate=month?' AND s.approved_month=?':day?' AND s.created>=? AND s.created<?':'';
 
  const all=value==='all';
  if(viewer.role!=='admin')fail('Admin access required.',403);
@@ -59,7 +60,7 @@ export async function projectFinance(db,viewer,value,day=null){
  const projectArgs=all?[]:[id];
  const entries=await db.all(`SELECT e.entry_id,e.campaign,p.title AS project_name,e.kind,e.paise,e.posted_on,e.note,e.voided_on,u.name AS author,v.name AS voided_by
   FROM project_transactions e JOIN campaigns p ON p.id=e.campaign JOIN users u ON u.id=e.created_by LEFT JOIN users v ON v.id=e.voided_by
-  WHERE ${projectWhere('e.campaign')}${day?' AND e.posted_on=?':''} ORDER BY e.posted_on DESC,e.entry_id DESC`,...projectArgs,...(day?[day]:[]));
+  WHERE ${projectWhere('e.campaign')}${month?' AND substr(e.posted_on,1,7)=?':day?' AND e.posted_on=?':''} ORDER BY e.posted_on DESC,e.entry_id DESC`,...projectArgs,...(month?[month]:day?[day]:[]));
  let received=0,expenses=0;
  for(const entry of entries){
   entry.paise=Number(entry.paise);
@@ -87,6 +88,9 @@ export async function projectFinance(db,viewer,value,day=null){
   earned+=row.earned;
   paid+=row.paid;
  }
- return {entries,costs,received,expenses,earned,paid,owed:earned-paid,spent:expenses+paid,
+ const months=await db.all(`SELECT approved_month AS period FROM submissions WHERE status='Approved'
+  UNION SELECT approved_month AS period FROM engagement_submissions WHERE status='Approved'
+  UNION SELECT substr(posted_on,1,7) AS period FROM project_transactions ORDER BY period DESC`);
+ return {months:months.map(row=>row.period).filter(Boolean),entries,costs,received,expenses,earned,paid,owed:earned-paid,spent:expenses+paid,
   cash:received-expenses-paid,remaining:received-expenses-earned};
 }

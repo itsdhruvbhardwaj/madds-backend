@@ -40,7 +40,7 @@ test('OpenRouter receives image data without the selected handle and fails safel
  assert.equal((await scanProof(input,async()=>new Response('',{status:429}))).status,'unavailable');
 });
 
-test('retry recovers missed handles and only consistent mismatches block',async()=>{
+test('retry recovers missed handles and requires a matching author',async()=>{
  const bytes=await sharp(Buffer.from('<svg width="200" height="150"><rect width="200" height="150" fill="white"/><text x="10" y="50">demo_31</text></svg>')).png().toBuffer();
  async function simulate(authors){
   const calls=[];
@@ -58,7 +58,7 @@ test('retry recovers missed handles and only consistent mismatches block',async(
  assert.equal(await simulate(['demo_31']),'matched');
  assert.equal(await simulate(['unrelated','demo_31']),'matched');
  assert.equal(await simulate(['unrelated',null,'demo_31']),'matched');
- assert.equal(await simulate(['unrelated','different','unrelated']),'uncertain');
+ assert.equal(await simulate(['unrelated','different','unrelated']),'not_found');
  assert.equal(await simulate(['unrelated','unrelated','unrelated']),'not_found');
 });
 
@@ -70,4 +70,33 @@ test('storage preserves phone screenshot dimensions and removes metadata',async(
  assert.ok(proof.size<image.length);
  const stored=await sharp(Buffer.from(await proof.arrayBuffer())).metadata();
  assert.deepEqual([stored.width,stored.height,stored.exif],[1290,2796,undefined]);
+});
+
+test('provider failures reach fallback and logs omit private proof data',async()=>{
+ const bytes=await sharp({create:{width:60,height:60,channels:3,background:'white'}}).png().toBuffer();
+ const input={bytes,member:107,username:'private_user',platform:'Instagram'};
+ for(const failure of ['timeout','http','invalid','offline']){
+  const logs=[],calls=[];
+  const result=await scanProof(input,async(url,options)=>{
+   const {model}=JSON.parse(options.body);
+   calls.push(model);
+   if(failure==='offline')throw new Error('private_user');
+   if(calls.length===1){
+    if(failure==='timeout')throw new DOMException('private_user','TimeoutError');
+    if(failure==='http')return new Response('',{status:503});
+    return Response.json({});
+   }
+   const comments=[{author:input.username,text:'secret comment',clear:true}];
+   return Response.json({id:'gen-123',model,choices:[{finish_reason:'stop',message:{content:JSON.stringify({comments})}}]});
+  },entry=>logs.push(entry));
+  assert.equal(calls.length,2);
+  assert.notEqual(calls[0],calls[1]);
+  assert.equal(result.status,failure==='offline'?'unavailable':'matched');
+  assert.equal(logs.at(-1).stage,'fallback');
+  assert.equal(logs.at(-1).status,result.status);
+  assert.equal(logs[2].status,'request');
+  assert.equal(new Set(logs.map(l=>l.scanId)).size,1);
+  if(failure!=='offline')assert.equal(logs.at(-1).generation,'gen-123');
+  assert.doesNotMatch(JSON.stringify(logs),/private_user|secret comment|base64|Bearer/);
+ }
 });

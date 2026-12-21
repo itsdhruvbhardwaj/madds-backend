@@ -278,11 +278,14 @@ async function engagementProof(task,data,identity,previous){
   }
  }
  const requireMatchingAuthor=status=>{
+  if(task.portal!=='Instagram'||status==='matched')return;
+  if(status==='unavailable')fail('Username verification is unavailable. Please retry shortly.',503);
+  if(status!=='not_found')fail('Upload a clearer screenshot showing your exact Instagram username and full comment.',422);
   if(status==='not_found')fail('We could not find @'+identity.username.replace(/^@/,'')+' among the visible comment authors. Choose the correct account or upload a screenshot showing your comment.',422);
  };
  const newImage=data.screenshot||(typeof data.evidence==='string'&&data.evidence.startsWith('data:image/')?data.evidence:'');
  if(!newImage&&previous?.status!=='Rejected'&&previous?.cloud_id&&previous.account_key===identity.key){
-  if(task.portal==='Instagram')requireMatchingAuthor(previous.ai_scan);
+  requireMatchingAuthor(previous.ai_scan==='matched'?'matched':'uncertain');
   return {format:mode,evidence:previous.evidence,evidenceHash:previous.image_hash,link,cloudId:previous.cloud_id,imageHash:previous.image_hash,comment:previous.comment_text,review:previous.ocr_review,scan:previous.ai_scan};
  }
  if(!newImage&&previous)fail('Upload a screenshot showing your username and full comment so we can check this proof.',422);
@@ -305,8 +308,8 @@ async function engagementProof(task,data,identity,previous){
  }catch{
   fail('Upload a readable, single PNG, JPG or WebP screenshot.',422);
  }
- // Check before storage and outside the write transaction. Only a clear mismatch blocks a proof.
- const scan=task.portal==='Instagram'&&scanEnabled?await scanProof({bytes,member:task.member,username:identity.username,platform:task.portal}):null;
+ // Check before storage and outside the write transaction. Instagram requires a verified author before storage.
+ const scan=task.portal==='Instagram'?await scanProof({bytes,member:task.member,username:identity.username,platform:task.portal}):null;
  requireMatchingAuthor(scan?.status);
  const asset=await uploadProof(task.campaign,await optimizedProof(bytes));
  data.createdAssets.push(asset.id);
@@ -1145,7 +1148,7 @@ const handleRequest = (async (req,res) => {
   if(req.method==='GET'&&path==='/api/finance'){
    if(!admin)fail('Admin access required.',403);
    const campaign=routeURL.searchParams.get('project');
-   return json(res,200,await db.transaction(()=>projectFinance(db,user,campaign,routeURL.searchParams.get('day'))));
+   return json(res,200,await db.transaction(()=>projectFinance(db,user,campaign,routeURL.searchParams.get('day'),routeURL.searchParams.get('month'))));
   }
   if(req.method==='GET'&&path==='/api/profile'){
    const profile=await readProfile(db,user,routeURL.searchParams.get('member'));
