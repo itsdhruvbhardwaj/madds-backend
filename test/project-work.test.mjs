@@ -487,7 +487,12 @@ test('Finance separates cash and approved costs, project shares of a paid month,
  assert.deepEqual([pending.received,pending.spent,pending.owed,pending.cash,pending.remaining],[50035,10010,250,40025,39775]);
  await call(2,'claimSalary',{month:'2025-05',bank:'HDFC Bank',holder:'Test',accountNumber:'12345678',ifsc:'HDFC0000001',branch:'Test'});
  assert.equal((await get()).paid,0);
- await call(1,'markSalaryPaid',{id:db.prepare('SELECT claim_id FROM salary_claims').get().claim_id});
+ const payment={id:db.prepare('SELECT claim_id FROM salary_claims').get().claim_id,date:today,reference:'TXN1234',method:'UPI',paise:500};
+ await call(2,'markSalaryPaid',{payments:[payment]},403);
+ await call(1,'markSalaryPaid',{payments:[payment,payment]},409);
+ assert.equal((await get()).paid,0);
+ await call(1,'markSalaryPaid',{payments:[payment]});
+ await call(1,'markSalaryPaid',{payments:[payment]},409);
  const monthly=await call(1,'finance?project=10&month=2025-05');
  assert.deepEqual([monthly.costs[0].paid,monthly.owed],[250,0]);
  const paid=await get();
@@ -817,7 +822,7 @@ test('post controls pause, resume and permanently stop all assignments while pre
  assert.equal((await call(1,'finance?project=10')).earned,250);
 });
 
-test('admin profile counts assignments once across 30 IST days and requires all proofs',async t=>{
+test('admin profile counts individual required and completed submissions across 30 IST days',async t=>{
  const {db,today,call}=await setup(t);
  const start=new Date(Date.parse(today)-29*86400000).toISOString().slice(0,10);
  const boundary=new Date(Date.parse(start)-19800000).toISOString().slice(0,19).replace('T',' ');
@@ -833,8 +838,8 @@ test('admin profile counts assignments once across 30 IST days and requires all 
  (1,'link','one','a','Approved'),(1,'link','two','b','Changes requested'),(1,'link','three','c','Rejected');
  INSERT INTO tasks(campaign,member,portal,title,due,assigned_on,status) VALUES
  (10,2,'Medium','Link','${today}','${today}','Submitted'),(10,2,'Medium','Monthly platform submission','${today}',NULL,'Approved');`);
- assert.deepEqual(await stats(),{assigned:2,completed:1});
+ assert.deepEqual(await stats(),{assigned:3,completed:2});
  db.exec("UPDATE engagement_submissions SET status='Submitted' WHERE evidence_hash='b'");
- assert.deepEqual(await stats(),{assigned:2,completed:2});
+ assert.deepEqual(await stats(),{assigned:3,completed:3});
  assert.equal((await call(2,'profile')).taskStats,undefined);
 });

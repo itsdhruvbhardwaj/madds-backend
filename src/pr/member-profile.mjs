@@ -27,16 +27,16 @@ export async function memberTaskStats(db, member, today) {
  const start=new Date(midnight-29*86400000).toISOString().slice(0,10);
  const utcBoundary=offset=>new Date(midnight+offset*86400000-19800000).toISOString().slice(0,19).replace('T',' ');
  const totals=await db.get(`WITH assignments AS (
-  SELECT CASE WHEN COUNT(s.id)>=t.submission_limit THEN 1 ELSE 0 END AS done
+  SELECT t.submission_limit AS required_count,COUNT(s.id) AS done
   FROM engagement_tasks t LEFT JOIN engagement_submissions s
    ON s.task=t.id AND s.status IN ('Submitted','Approved')
   WHERE t.member=? AND t.deleted=0 AND t.created>=? AND t.created<?
   GROUP BY t.id,t.submission_limit
   UNION ALL
-  SELECT CASE WHEN status IN ('Submitted','Approved') THEN 1 ELSE 0 END
+  SELECT 1,CASE WHEN status IN ('Submitted','Approved') THEN 1 ELSE 0 END
   FROM tasks WHERE member=? AND assigned_on BETWEEN ? AND ?
  )
- SELECT COUNT(*) AS assigned,COALESCE(SUM(done),0) AS completed FROM assignments`,
+ SELECT COALESCE(SUM(required_count),0) AS assigned,COALESCE(SUM(done),0) AS completed FROM assignments`,
  member,utcBoundary(-29),utcBoundary(1),member,start,today);
  return {assigned:Number(totals.assigned),completed:Number(totals.completed)};
 }

@@ -1,3 +1,4 @@
+import {paymentSchema,workMonth,lastClosed,payrollRows,projectEarnings,recordPayments,remind} from './payroll.mjs';
 import {fail,field,emailField,googleIdentity,body,json,firebase,configured} from '../shared/http.mjs';
 import {openDatabase} from '../shared/database.mjs';
 import {allowedOrigin} from '../shared/origin.mjs';
@@ -83,6 +84,7 @@ await db.transaction(async ()=>{
   .replaceAll('DEFAULT CURRENT_TIMESTAMP',"DEFAULT to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS')") : schema);
  await db.exec(mailSchema);
  await db.exec(financeSchema);
+ await db.exec(paymentSchema);
 });
 
 // Account identity is the user ID, email and Google UID. Older installs also indexed display names.
@@ -204,12 +206,16 @@ await db.transaction(async()=>{
 async function creditApproved(member,month,paise=250){
  await run('INSERT INTO salary_months(member,month,approved,paise) VALUES(?,?,1,?) ON CONFLICT(member,month) DO UPDATE SET approved=salary_months.approved+1,paise=salary_months.paise+excluded.paise',member,month,paise);
 }
-async function reviseApproval(member,oldStatus,newStatus,approvedMonth,paise=250){
+async function reviseApproval(member,oldStatus,newStatus,approvedMonth,created,paise=250){
  if((oldStatus==='Approved')===(newStatus==='Approved'))return;
- const month=oldStatus==='Approved'?(approvedMonth||indiaDay().slice(0,7)):indiaDay().slice(0,7);
+ const today=indiaDay();
+ let month=oldStatus==='Approved'?approvedMonth:workMonth(created,today);
+ if(!month)fail('Missing payroll month. Check this record.',409);
+ if(newStatus==='Approved'&&month!==today.slice(0,7)&&await get('SELECT claim_id FROM salary_claim_months WHERE member=? AND month=?',member,month))month=today.slice(0,7);
  if(await get('SELECT claim_id FROM salary_claim_months WHERE member=? AND month=?',member,month))fail('This salary month has already been claimed. Contact the admin to correct its payment record.',409);
  if(newStatus==='Approved')await creditApproved(member,month,paise);
  else await run('UPDATE salary_months SET approved=CASE WHEN approved>0 THEN approved-1 ELSE 0 END,paise=CASE WHEN paise>=? THEN paise-? ELSE 0 END WHERE member=? AND month=?',paise,paise,member,month);
+ return month;
 }
 if(migrate){
 await db.transaction(async()=>{
@@ -470,10 +476,10 @@ function payRate(value){
 }
 const salaryBanks=['State Bank of India','HDFC Bank','ICICI Bank','Axis Bank','Punjab National Bank','Bank of Baroda','Canara Bank','Union Bank of India','Bank of India','Indian Bank','Kotak Mahindra Bank','IDFC FIRST Bank','Other'];
 async function listClaims(member){
- const rows=await all('SELECT c.claim_id,c.member,u.name,c.claimed_on,c.status,m.month,m.approved,m.paise FROM salary_claims c JOIN users u ON u.id=c.member JOIN salary_claim_months m ON m.claim_id=c.claim_id '+(member==null?'':'WHERE c.member=? ')+'ORDER BY c.claimed_on DESC,c.claim_id,m.month',...(member==null?[]:[member]));
+ const rows=await all('SELECT p.paid_on,p.method,p.reference,c.claim_id,c.member,u.name,c.claimed_on,c.status,m.month,m.approved,m.paise FROM salary_claims c JOIN users u ON u.id=c.member JOIN salary_claim_months m ON m.claim_id=c.claim_id LEFT JOIN salary_payments p ON p.claim_id=c.claim_id '+(member==null?'':'WHERE c.member=? ')+'ORDER BY c.claimed_on DESC,c.claim_id,m.month',...(member==null?[]:[member]));
  const claims=new Map();
  for(const row of rows){
-  if(!claims.has(row.claim_id))claims.set(row.claim_id,{id:row.claim_id,name:row.name,date:row.claimed_on,status:row.status,months:[],approved:0,amount:0});
+  if(!claims.has(row.claim_id))claims.set(row.claim_id,{id:row.claim_id,member:row.member,paidOn:row.paid_on,method:row.method,reference:row.reference,name:row.name,date:row.claimed_on,status:row.status,months:[],approved:0,amount:0});
   const claim=claims.get(row.claim_id);
   claim.months.push(row.month);
   claim.approved+=Number(row.approved);
@@ -660,10 +666,16 @@ const mutations = {
  async claimSalary(data,user){
   const month=data.month;
   if(typeof month!=='string'||!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))fail('Choose a valid salary month.');
-  if(month>=indiaDay().slice(0,7))fail('Claims open after the selected month ends in India.',409);
+  if(month>lastClosed(indiaDay()))fail('Claims open on the 4th of the following month (IST).',409);
   if(await get('SELECT claim_id FROM salary_claim_months WHERE member=? AND month=?',user.id,month))fail('This month has already been claimed.',409);
   const row=await get('SELECT approved,paise FROM salary_months WHERE member=? AND month=?',user.id,month);
-  if(!row||Number(row.approved)<1)fail('This month has no approved submissions to claim.',409);
+  if(!row||Number(row.approved)<1||!Number.isSafeInteger(Number(row.paise))||Number(row.paise)<=0)fail('This month has no approved submissions to claim.',409);
+  if(data.expectedPaise!=null&&Number(data.expectedPaise)!==Number(row.paise))fail('Earnings changed. Refresh before claiming.',409);
+  if(data.reuse){
+   const prior=await get('SELECT bank,holder,account_number,ifsc,branch FROM salary_claims WHERE claim_id=? AND member=?',data.reuse,user.id);
+   if(!prior)fail('Choose your own saved bank details.',409);
+   data={bank:salaryBanks.includes(prior.bank)?prior.bank:'Other',otherBank:prior.bank,holder:prior.holder,accountNumber:prior.account_number,ifsc:prior.ifsc,branch:prior.branch};
+  }
   if(!salaryBanks.includes(data.bank))fail('Select a bank.');
   const bank=data.bank==='Other'?field(data.otherBank,'Bank name',100):data.bank;
   const holder=field(data.holder,'Account holder name',120),branch=field(data.branch,'Branch',120);
@@ -672,12 +684,21 @@ const mutations = {
   const id=randomBytes(12).toString('hex');
   await run('INSERT INTO salary_claims(claim_id,member,claimed_on,status,bank,holder,account_number,ifsc,branch) VALUES(?,?,?,?,?,?,?,?,?)',id,user.id,indiaDay(),'In progress',bank,holder,account,ifsc,branch);
   await run('INSERT INTO salary_claim_months(member,month,claim_id,approved,paise) VALUES(?,?,?,?,?)',user.id,month,id,row.approved,row.paise);
+  await notices.enqueue(user.id,'salary','Salary claim received','Your '+month+' claim is pending payment.',{destination:'salary'});
  },
- async markSalaryPaid(data){
-  const result=await run("UPDATE salary_claims SET status='Paid' WHERE claim_id=? AND status='In progress'",data.id);
-  if(!result.changes)fail('This claim is no longer pending.',409);
+ async archivedClaim(data){
+  const user=await get("SELECT id FROM users WHERE id=? AND role='team' AND archived_at IS NOT NULL",Number(data.member));
+  if(!user)fail('Select an archived member.',409);
+  await mutations.claimSalary({...data,reuse:null},user);
  },
-
+ async salaryReminder(data){
+  const member=Number(data.member);
+  if(!Number.isSafeInteger(member)||member<1||typeof data.month!=='string')fail('Select a member and month.');
+  await remind(db,notices,indiaDay(),member,data.month);
+ },
+ async markSalaryPaid(data,user){
+  await recordPayments(db,notices,user,data.payments,indiaDay());
+ },
 
  async members(data) {
   const email=emailField(data.email);
@@ -824,7 +845,7 @@ const mutations = {
   await run('UPDATE engagement_tasks SET status=? WHERE id=?',latest?.status||'Assigned',proof.task);
  },
  async reviewEngagement(data){
-  const submission=await get(`SELECT s.id,s.task,s.status,s.evidence_hash,s.approved_month,s.awarded_paise,s.account_key,
+  const submission=await get(`SELECT s.id,s.task,s.status,s.created,s.evidence_hash,s.approved_month,s.awarded_paise,s.account_key,
    t.member,t.deleted,COALESCE(t.pay_paise,c.pay_paise,250) AS pay_paise
    FROM engagement_submissions s JOIN engagement_tasks t ON t.id=s.task JOIN campaigns c ON c.id=t.campaign
    WHERE s.id=?`,Number(data.submission));
@@ -841,9 +862,9 @@ const mutations = {
   const feedback=data.status==='Approved'?'':field(data.feedback,'Feedback',1500);
   if(submission.deleted&&data.status==='Changes requested')fail('Members cannot revise proofs for a deleted task.',409);
   const awarded=submission.status==='Approved'?(submission.awarded_paise??250):submission.pay_paise;
-  await reviseApproval(submission.member,submission.status,data.status,submission.approved_month,awarded);
+  const payrollMonth=await reviseApproval(submission.member,submission.status,data.status,submission.approved_month,submission.created,awarded);
   const correctionUntil=correctionDeadline(data.status);
-  await run('UPDATE engagement_submissions SET status=?,feedback=?,approved_month=?,awarded_paise=?,correction_until=? WHERE id=?',data.status,feedback,data.status==='Approved'?(submission.approved_month||indiaDay().slice(0,7)):null,data.status==='Approved'?awarded:null,correctionUntil,submission.id);
+  await run('UPDATE engagement_submissions SET status=?,feedback=?,approved_month=?,awarded_paise=?,correction_until=? WHERE id=?',data.status,feedback,data.status==='Approved'?payrollMonth:null,data.status==='Approved'?awarded:null,correctionUntil,submission.id);
   const latest=await get('UPDATE engagement_tasks SET status=(SELECT status FROM engagement_submissions WHERE task=? ORDER BY id DESC LIMIT 1) WHERE id=? RETURNING status',submission.task,submission.task);
   await notices.taskEvent('post',submission.task,'review','Submission '+data.status.toLowerCase());
   return {ok:true,review:{id:submission.id,task:submission.task,status:data.status,feedback,...(correctionUntil?{correction_until:correctionUntil}:{}),taskStatus:latest.status}};
@@ -1024,15 +1045,15 @@ const mutations = {
   if(data.project)await run('DELETE FROM link_drafts WHERE member=? AND campaign=?',user.id,Number(data.project));
  },
  async review(data) {
-  const submission = await get('SELECT s.id,s.task,s.status,s.approved_month,s.link,t.member FROM submissions s JOIN tasks t ON t.id=s.task WHERE s.id=?',Number(data.submission));
+  const submission = await get('SELECT s.id,s.task,s.status,s.created,s.approved_month,s.link,t.member FROM submissions s JOIN tasks t ON t.id=s.task WHERE s.id=?',Number(data.submission));
   if (!submission) fail('Submission unavailable.',404);
   if((data.previousStatus&&submission.status!==data.previousStatus)||(data.previousLink&&submission.link!==data.previousLink))fail('This submission changed. Refresh before reviewing it.',409);
   if (!['Approved','Changes requested','Rejected'].includes(data.status)) fail('Choose a review decision.');
   if (data.status===submission.status) fail('Choose a different status.',409);
   const feedback = data.status === 'Approved' ? '' : field(data.feedback,'Feedback',1500);
-  await reviseApproval(submission.member,submission.status,data.status,submission.approved_month);
+  const payrollMonth=await reviseApproval(submission.member,submission.status,data.status,submission.approved_month,submission.created);
   const correctionUntil=correctionDeadline(data.status);
-  await run('UPDATE submissions SET status=?,feedback=?,approved_month=?,correction_until=? WHERE id=?',data.status,feedback,data.status==='Approved'?(submission.approved_month||indiaDay().slice(0,7)):null,correctionUntil,submission.id);
+  await run('UPDATE submissions SET status=?,feedback=?,approved_month=?,correction_until=? WHERE id=?',data.status,feedback,data.status==='Approved'?payrollMonth:null,correctionUntil,submission.id);
   await run('UPDATE tasks SET status=? WHERE id=?',data.status,submission.task);
   await notices.taskEvent('link',submission.task,'review','Submission '+data.status.toLowerCase());
   return {ok:true,review:{id:submission.id,task:submission.task,status:data.status,feedback,...(correctionUntil?{correction_until:correctionUntil}:{}),taskStatus:data.status}};
@@ -1190,16 +1211,18 @@ const handleRequest = (async (req,res) => {
   if(req.method==='GET'&&path==='/api/salary-sheet'){
    if(!admin)fail('Admin access required.',403);
    const records=await db.transaction(async()=>{
-    const claims=await listClaims(null);
-    const accounts=new Map((await all('SELECT claim_id,bank,holder,account_number,ifsc,branch FROM salary_claims')).map(row=>[row.claim_id,row]));
+    const period=routeURL.searchParams.get('month');
+    const pending=routeURL.searchParams.get('pending')==='1';
+    const claims=(await listClaims(null)).filter(c=>(!period||c.months.includes(period))&&(!pending||c.status==='In progress'));
+    const accounts=new Map((await all('SELECT claim_id,bank,holder,account_number,ifsc,branch FROM salary_claims'+(pending?" WHERE status='In progress'":''))).map(row=>[row.claim_id,row]));
     return claims.map(c=>({...c,...accounts.get(c.id)}));
    });
    const {default:ExcelJS}=await import('exceljs');
    const book=new ExcelJS.Workbook(),ws=book.addWorksheet('Salary claims',{views:[{state:'frozen',ySplit:1}]});
-   ws.columns=['Claim ID','Member','Claim date (IST)','Months','Approved submissions','Amount (INR)','Status','Bank','Account holder','Account number','IFSC','Branch'].map(header=>({header,width:25}));
+   ws.columns=['Claim ID','Member','Claim date (IST)','Months','Approved submissions','Amount (INR)','Status','Bank','Account holder','Account number','IFSC','Branch','Paid on','Method','UTR / reference'].map(header=>({header,width:25}));
    const {formatReportDate,reportMonth}=await import('./report-dates.mjs');
    for(const c of records){
-    const row=ws.addRow([c.id,c.name,c.date,c.months.map(reportMonth).join(', '),c.approved,c.amount,c.status,c.bank,c.holder,c.account_number,c.ifsc,c.branch]);
+    const row=ws.addRow([c.id,c.name,c.date,c.months.map(reportMonth).join(', '),c.approved,c.amount,c.status,c.bank,c.holder,c.account_number,c.ifsc,c.branch,c.paidOn,c.method,c.reference]);
     formatReportDate(row.getCell(3));
    }
    ws.getColumn(6).numFmt='#,##0.00';ws.getColumn(10).numFmt='@';ws.getRow(1).font={bold:true};
@@ -1250,7 +1273,10 @@ const handleRequest = (async (req,res) => {
    return json(res,200,{
     version:(await get('SELECT version FROM workspace_revision WHERE slot=1')).version,user, portals:selectablePortals,
     notificationUnread:admin?undefined:await notices.unread(user.id),
-    claims:await listClaims(admin?null:user.id),salaryBanks:admin?undefined:salaryBanks,
+    claims:await listClaims(admin?null:user.id),salaryBanks,closedThrough:lastClosed(today),
+    payroll:admin?await payrollRows(db):undefined,
+    salaryProjects:admin?undefined:await projectEarnings(db,user.id),
+    reuseBank:admin?undefined:await get('SELECT claim_id AS id,bank,substr(account_number,length(account_number)-3,4) AS ending FROM salary_claims WHERE member=? ORDER BY claimed_on DESC,claim_id DESC LIMIT 1',user.id),
     salary:admin?undefined:(await all('SELECT month,approved,paise FROM salary_months WHERE member=? ORDER BY month DESC',user.id)).map(row=>monthlySalary(row.month,row.approved,row.paise)),
     personalApproved:admin?undefined:Number((await get("SELECT COUNT(*) AS count FROM submissions s JOIN tasks t ON t.id=s.task WHERE t.member=? AND s.status='Approved' AND s.created>=? AND s.created<?",user.id,sqlTime(Date.parse(month+'-01T00:00:00Z')-indiaOffset),sqlTime(Date.UTC(Number(month.slice(0,4)),Number(month.slice(5)),1)-indiaOffset))).count),
     availability:admin?await memberAvailability():undefined,bookings:admin?await reservations():undefined,
@@ -1381,15 +1407,38 @@ async function migrateProof(){
 }
 if(!readOnly && process.env.RUN_PROOF_JOBS==='true')setInterval(migrateProof,60000).unref();
 
+// Upgrade an existing Socials database without running unrelated historical backfills.
+if(!readOnly && process.env.RUN_MIGRATIONS==='payroll'){
+ await db.transaction(async()=>{
+  const check=()=>get(`SELECT
+   (SELECT COUNT(*) FROM salary_months) AS months,
+   (SELECT SUM(paise) FROM salary_months) AS earned,
+   (SELECT COUNT(*) FROM salary_claims) AS claims,
+   (SELECT COUNT(*) FROM salary_claim_months) AS periods,
+   (SELECT SUM(paise) FROM salary_claim_months) AS claimed,
+   (SELECT SUM(m.paise) FROM salary_claim_months m JOIN salary_claims c ON c.claim_id=m.claim_id WHERE c.status='Paid') AS paid`);
+  const before=await check();
+  await db.exec(paymentSchema);
+  if(JSON.stringify(before)!==JSON.stringify(await check()))throw Error('Payroll reconciliation failed');
+ });
+ startup('Payroll table ready, existing counts and balances unchanged');
+}
+await get('SELECT claim_id,paid_on,method,reference FROM salary_payments LIMIT 0');
 await get('SELECT users.firebase_uid,users.archived_at,oauth_sessions.absolute_expiry,campaigns.title,submissions.correction_until,engagement_submissions.correction_until FROM users,oauth_sessions,campaigns,submissions,engagement_submissions LIMIT 0');
 ready=true;
 startup('Database ready');
 console.log('PR API listening on '+port);
 if(notices){
  const sendPending=()=>notices.drain();
+ let salaryChecked='';
  const checkDeadlines=()=>db.transaction(async()=>{
   await expireCorrections(db,notices);
   await notices.reminders();
+  const today=indiaDay();
+  if(today!==salaryChecked&&today.slice(-2)>='04'){
+   await remind(db,notices,today);
+   salaryChecked=today;
+  }
  }).then(sendPending).catch(()=>console.warn('Task deadlines or notification reminders pending.'));
  void checkDeadlines();
  setInterval(sendPending,10000).unref();
