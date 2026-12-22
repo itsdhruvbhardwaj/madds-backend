@@ -40,26 +40,22 @@ test('OpenRouter receives image data without the selected handle and fails safel
  assert.equal((await scanProof(input,async()=>new Response('',{status:429}))).status,'unavailable');
 });
 
-test('retry recovers missed handles and requires a matching author',async()=>{
+test('only one primary call for matches, misses and unclear handles',async()=>{
  const bytes=await sharp(Buffer.from('<svg width="200" height="150"><rect width="200" height="150" fill="white"/><text x="10" y="50">demo_31</text></svg>')).png().toBuffer();
- async function simulate(authors){
+ async function simulate(author){
   const calls=[];
   const result=await scanProof({bytes,member:99,username:'demo_31',platform:'Instagram'},async(url,options)=>{
    calls.push(JSON.parse(options.body));
-   const author=authors[calls.length-1];
    const comments=author?[{author,text:'Good',clear:true}]:[];
    return Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify({comments})}}]});
   });
-  assert.equal(calls.length,authors.length);
-  if(calls.length>1)assert.notEqual(calls[0].messages[1].content[1].image_url.url,calls[1].messages[1].content[1].image_url.url);
-  if(calls.length===3)assert.notEqual(calls[0].model,calls[2].model);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].model,process.env.OPENROUTER_MODEL?.trim()||'google/gemini-3.1-flash-lite');
   return result.status;
  }
- assert.equal(await simulate(['demo_31']),'matched');
- assert.equal(await simulate(['unrelated','demo_31']),'matched');
- assert.equal(await simulate(['unrelated',null,'demo_31']),'matched');
- assert.equal(await simulate(['unrelated','different','unrelated']),'not_found');
- assert.equal(await simulate(['unrelated','unrelated','unrelated']),'not_found');
+ assert.equal(await simulate('demo_31'),'matched');
+ assert.equal(await simulate('unrelated'),'not_found');
+ assert.equal(await simulate(null),'uncertain');
 });
 
 test('storage preserves phone screenshot dimensions and removes metadata',async()=>{
@@ -72,7 +68,7 @@ test('storage preserves phone screenshot dimensions and removes metadata',async(
  assert.deepEqual([stored.width,stored.height,stored.exif],[1290,2796,undefined]);
 });
 
-test('provider failures reach fallback and logs omit private proof data',async()=>{
+test('provider failures stop after one request and logs omit private proof data',async()=>{
  const bytes=await sharp({create:{width:60,height:60,channels:3,background:'white'}}).png().toBuffer();
  const input={bytes,member:107,username:'private_user',platform:'Instagram'};
  for(const failure of ['timeout','http','invalid','offline']){
@@ -81,22 +77,16 @@ test('provider failures reach fallback and logs omit private proof data',async()
    const {model}=JSON.parse(options.body);
    calls.push(model);
    if(failure==='offline')throw new Error('private_user');
-   if(calls.length===1){
-    if(failure==='timeout')throw new DOMException('private_user','TimeoutError');
-    if(failure==='http')return new Response('',{status:503});
-    return Response.json({});
-   }
-   const comments=[{author:input.username,text:'secret comment',clear:true}];
-   return Response.json({id:'gen-123',model,choices:[{finish_reason:'stop',message:{content:JSON.stringify({comments})}}]});
+   if(failure==='timeout')throw new DOMException('private_user','TimeoutError');
+   if(failure==='http')return new Response('',{status:503});
+   return Response.json({});
   },entry=>logs.push(entry));
-  assert.equal(calls.length,2);
-  assert.notEqual(calls[0],calls[1]);
-  assert.equal(result.status,failure==='offline'?'unavailable':'matched');
-  assert.equal(logs.at(-1).stage,'fallback');
+  assert.equal(calls.length,1);
+  assert.equal(result.status,'unavailable');
+  assert.equal(logs.at(-1).stage,'primary');
   assert.equal(logs.at(-1).status,result.status);
-  assert.equal(logs[2].status,'request');
+  assert.equal(logs.length,2);
   assert.equal(new Set(logs.map(l=>l.scanId)).size,1);
-  if(failure!=='offline')assert.equal(logs.at(-1).generation,'gen-123');
   assert.doesNotMatch(JSON.stringify(logs),/private_user|secret comment|base64|Bearer/);
  }
 });

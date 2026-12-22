@@ -283,15 +283,8 @@ async function engagementProof(task,data,identity,previous){
    return {format:'link',evidence:link,evidenceHash,link,cloudId:null,imageHash:null,comment:null,review:null,scan:null};
   }
  }
- const requireMatchingAuthor=status=>{
-  if(task.portal!=='Instagram'||status==='matched')return;
-  if(status==='unavailable')fail('Username verification is unavailable. Please retry shortly.',503);
-  if(status!=='not_found')fail('Upload a clearer screenshot showing your exact Instagram username and full comment.',422);
-  if(status==='not_found')fail('We could not find @'+identity.username.replace(/^@/,'')+' among the visible comment authors. Choose the correct account or upload a screenshot showing your comment.',422);
- };
  const newImage=data.screenshot||(typeof data.evidence==='string'&&data.evidence.startsWith('data:image/')?data.evidence:'');
  if(!newImage&&previous?.status!=='Rejected'&&previous?.cloud_id&&previous.account_key===identity.key){
-  requireMatchingAuthor(previous.ai_scan==='matched'?'matched':'uncertain');
   return {format:mode,evidence:previous.evidence,evidenceHash:previous.image_hash,link,cloudId:previous.cloud_id,imageHash:previous.image_hash,comment:previous.comment_text,review:previous.ocr_review,scan:previous.ai_scan};
  }
  if(!newImage&&previous)fail('Upload a screenshot showing your username and full comment so we can check this proof.',422);
@@ -314,9 +307,8 @@ async function engagementProof(task,data,identity,previous){
  }catch{
   fail('Upload a readable, single PNG, JPG or WebP screenshot.',422);
  }
- // Check before storage and outside the write transaction. Instagram requires a verified author before storage.
+ // Scan once outside the transaction. Unverified screenshots remain submitted for admin review.
  const scan=task.portal==='Instagram'?await scanProof({bytes,member:task.member,username:identity.username,platform:task.portal}):null;
- requireMatchingAuthor(scan?.status);
  const asset=await uploadProof(task.campaign,await optimizedProof(bytes));
  data.createdAssets.push(asset.id);
  return {format:mode,evidence:asset.url,evidenceHash:imageHash,imageHash,cloudId:asset.id,link,comment:scan?.comment??null,review:null,scan:scan?.status??null};

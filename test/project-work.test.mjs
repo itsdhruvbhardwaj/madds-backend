@@ -638,45 +638,46 @@ test('verification preserves uploaded hashes including emoji',async t=>{
  }
 });
 
-test('disabled scanner blocks forged verification and unverified edits',async t=>{
+test('disabled scanner accepts proof for review and ignores forged verification',async t=>{
  const {call,db,today}=await setup(t);
  await call(1,'engagementTask',{campaign:10,title:'Scan',portal:'Instagram',targetUrl:'https://www.instagram.com/p/scan/',startDate:today,endDate:today,submissionLimit:1,commentsPerId:1,members:[2]});
  const task=db.prepare('SELECT id FROM engagement_tasks WHERE member=2').get().id;
  await call(2,'saveProfile',{mobile:'',accounts:[{platform:'Instagram',username:'Demo'}]});
- await call(2,'submitEngagement',{task,username:'Demo',screenshot:await screenshot('Demo'),ai_scan:'matched'},503);
- assert.equal((await call(2,'state')).engagementSubmissions.length,0);
- db.prepare("INSERT INTO engagement_submissions(task,format,evidence,evidence_hash,username,account_key,cloud_id,ai_scan,status) VALUES(?,'screenshot','photo','hash','Demo','demo','asset','uncertain','Submitted')").run(task);
- const submission=db.prepare('SELECT id FROM engagement_submissions').get().id;
- await call(2,'editEngagement',{submission,ai_scan:'matched'},422);
+ await call(2,'submitEngagement',{task,username:'Demo',screenshot:await screenshot('Demo'),ai_scan:'matched'});
+ const saved=(await call(1,'state')).engagementSubmissions[0];
+ assert.equal(saved.status,'Submitted');
+ assert.equal(saved.ai_scan,'unavailable');
+ await call(2,'editEngagement',{submission:saved.id,ai_scan:'matched'});
+ assert.equal((await call(1,'state')).engagementSubmissions[0].ai_scan,'unavailable');
 });
 
-test('AI blocks a missing author before saving and accepts a corrected account for review',async t=>{
+test('missing author is flagged for review without attributing another comment',async t=>{
  const {call,db,today}=await setup(t,{scan:true});
  await call(1,'engagementTask',{campaign:10,title:'Scan',portal:'Instagram',targetUrl:'https://www.instagram.com/p/scan/',startDate:today,endDate:today,submissionLimit:1,commentsPerId:1,members:[2]});
  const task=db.prepare('SELECT id FROM engagement_tasks WHERE member=2').get().id;
  const username='jaipalsingh_007',wrong='itsdhruvbhardwaj';
  await call(2,'saveProfile',{mobile:'',accounts:[username,wrong].map(username=>({platform:'Instagram',username}))});
  const image=await screenshot(username,'Amazing');
- const error=await call(2,'submitEngagement',{task,username:wrong,screenshot:image,ai_scan:'matched'},422);
- assert.match(error.error,/@itsdhruvbhardwaj/);
- assert.equal((await call(2,'state')).engagementSubmissions.length,0);
- const {proof}=await call(2,'submitEngagement',{task,username,screenshot:image});
- assert.equal(proof.ai_scan,'matched');
+ const {proof}=await call(2,'submitEngagement',{task,username:wrong,screenshot:image,ai_scan:'matched'});
+ assert.equal(proof.ai_scan,'not_found');
  const saved=(await call(1,'state')).engagementSubmissions[0];
  assert.equal(saved.status,'Submitted');
- assert.equal(saved.ai_scan,'matched');
- assert.equal(saved.comment_text,'Amazing');
+ assert.equal(saved.ai_scan,'not_found');
+ assert.equal(saved.comment_text,null);
  assert.equal((await call(1,'finance?project=10')).earned,0);
 });
 
-test('a merged Instagram underscore blocks submission without changing the selected account',async t=>{
+test('a merged Instagram underscore triggers manual review without changing the selected account',async t=>{
  const {call,db,today}=await setup(t,{scan:true});
  await call(1,'engagementTask',{campaign:10,title:'Review',portal:'Instagram',targetUrl:'https://www.instagram.com/p/check/',startDate:today,endDate:today,submissionLimit:1,commentsPerId:1,members:[2]});
  const task=db.prepare('SELECT id FROM engagement_tasks WHERE member=2').get().id;
  const username='jaipalsingh__007';
  await call(2,'saveProfile',{mobile:'',accounts:[{platform:'Instagram',username}]});
- await call(2,'submitEngagement',{task,username,screenshot:await screenshot(username)},422);
- assert.equal((await call(2,'state')).engagementSubmissions.length,0);
+ await call(2,'submitEngagement',{task,username,screenshot:await screenshot(username)});
+ const saved=(await call(1,'state')).engagementSubmissions[0];
+ assert.equal(saved.status,'Submitted');
+ assert.equal(saved.username,username);
+ assert.equal(saved.ai_scan,'uncertain');
  assert.equal((await call(1,'finance?project=10')).earned,0);
 });
 

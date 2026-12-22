@@ -4,7 +4,6 @@ import { similarInstagramHandle } from './comment-text.mjs';
 
 export const scanEnabled=Boolean(process.env.OPENROUTER_API_KEY?.trim());
 const model=process.env.OPENROUTER_MODEL?.trim()||'google/gemini-3.1-flash-lite';
-const fallback=process.env.OPENROUTER_FALLBACK_MODEL?.trim()||'google/gemini-3-flash-preview';
 const schema={
  type:'object',additionalProperties:false,required:['comments'],
  properties:{comments:{type:'array',items:{
@@ -63,34 +62,16 @@ export async function scanProof({bytes,member,username,platform},send=fetch,log=
  try{
   const original=sharp(bytes,{limitInputPixels:16000000}).rotate()
    .resize(3200,3200,{fit:'inside',withoutEnlargement:true});
-  const image=await original.clone().webp({lossless:true,effort:2}).toBuffer();
+  const image=await original.webp({lossless:true,effort:2}).toBuffer();
   if(image.length>8*1024*1024)return stop('image_too_large');
-  let result=await attempt(image,model,'primary','initial');
-  if(result.status==='matched')return result;
-  if(result.status!=='unavailable'){
-   try{
-    const enhanced=await original.clone().normalise().sharpen({sigma:0.8})
-     .webp({lossless:true,effort:2}).toBuffer();
-    result=await attempt(enhanced,model,'enhanced',result.status);
-   }catch{
-    log({scanId,stage:'enhanced',status:'unavailable',reason:'processing_error'});
-    result={status:'unavailable'};
-   }
-   if(result.status==='matched')return result;
-  }
-  if(fallback===model)return stop('duplicate_fallback_model');
-  return await attempt(image,fallback,'fallback',result.status);
+  return await attempt(image);
  }catch{
   return stop('processing_error');
  }finally{active--;}
 
- async function attempt(image,model,stage,reason){
+ async function attempt(image){
   const start=Date.now();
-  const info={scanId,stage,model,reason};
-  if(image.length>8*1024*1024){
-   log({...info,status:'unavailable',error:'image_too_large'});
-   return {status:'unavailable'};
-  }
+  const info={scanId,stage:'primary',model,reason:'initial'};
   log({...info,status:'request'});
   try{
    const result=await read(image,model,info);
