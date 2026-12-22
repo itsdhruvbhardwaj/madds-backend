@@ -581,8 +581,8 @@ async function saveEngagementTask(data,taskKey=null,urgent=false){
   if(portal==='Instagram'&&commentsPerId<previous.comments_per_id)await checkLimitChange(db,project,taskKey,commentsPerId);
   if(submissionLimit<used)fail('A member already submitted '+used+' proofs. Set the limit to at least '+used+'.',409);
   if(assignments.some(row=>Number(row.proofs)>0&&!selected.has(row.member)))fail('Members who submitted proof must remain on this task.',409);
-  if(portal!==previous.portal||targetUrl!==previous.target_url||submissionMode!==proofMode(previous)){
-   fail('This task has submissions. Keep its platform, target post and proof type unchanged.',409);
+  if(portal!==previous.portal||submissionMode!==proofMode(previous)){
+   fail('This task has submissions. Keep its platform and proof type unchanged.',409);
   }
  }
 

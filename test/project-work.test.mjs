@@ -344,7 +344,11 @@ test('post proofs require a profile handle and screenshot and enforce the shared
  assert.equal((await call(3,'state')).commentAccounts[0].usage[taskKey],2);
  await call(1,'editEngagementTask',{...draft,taskKey,commentsPerId:1},409);
  await call(1,'reviewEngagement',{submission,status:'Approved'});
- await call(1,'editEngagementTask',{...draft,taskKey,taskPay:'20'});
+ const corrected='https://www.instagram.com/reels/Corrected/';
+ await call(1,'editEngagementTask',{...draft,taskKey,submissionMode:'link_only'},409);
+ await call(1,'editEngagementTask',{...draft,taskKey,taskPay:'20',targetUrl:corrected});
+ assert.deepEqual(db.prepare('SELECT target_url FROM engagement_tasks').all().map(t=>t.target_url),[corrected,corrected]);
+ assert.equal(db.prepare('SELECT status FROM engagement_submissions WHERE id=?').get(submission).status,'Approved');
  assert.equal((await call(1,'finance?project=10')).earned,435);
  await call(1,'reviewEngagement',{submission,status:'Rejected',feedback:'Incorrect'});
  assert.equal((await call(1,'finance?project=10')).earned,0);
