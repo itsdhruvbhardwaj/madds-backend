@@ -104,6 +104,39 @@ test('only an admin can archive a matching account and the old delete action arc
 const timedTask={campaign:10,title:'Timed post',portal:'Instagram',targetUrl:'https://www.instagram.com/p/example/',
  submissionLimit:3,commentsPerId:1,members:[2,3],expiryMode:'hours',expiryHours:'25'};
 
+test('Instagram username quotas multiply once and preserve earlier assignments and earnings',async t=>{
+ const {call,today}=await setup(t);
+ const draft={campaign:10,title:'Two accounts',portal:'Instagram',targetUrl:'https://www.instagram.com/p/example/',
+  startDate:today,endDate:today,submissionMode:'screenshot',members:[2,3],commentsPerId:2,taskPay:'2.50'};
+ const legacy={...draft,submissionLimit:2};
+ const old=await call(1,'engagementTask',legacy);
+ const fresh={...draft,usernamesPerMember:2};
+ const {taskKey}=await call(1,'engagementTask',fresh);
+ const tasks=async(id,key)=>(await call(id,'state')).engagementTasks.filter(t=>t.task_key===key);
+ assert.equal((await tasks(1,taskKey)).reduce((n,t)=>n+t.submission_limit,0),8);
+ const [row]=await tasks(2,taskKey);
+ assert.equal(row.username_limit,2);
+ assert.equal(row.submission_limit,4);
+ await call(1,'editEngagementTask',{...fresh,taskKey,title:'Renamed'});
+ assert.equal((await tasks(2,taskKey))[0].submission_limit,4);
+ await call(2,'saveProfile',{mobile:'',accounts:['alpha','beta','gamma'].map(username=>({platform:'Instagram',username}))});
+ const submit=async(username,text,status=200)=>call(2,'submitEngagement',{task:row.id,username,screenshot:await screenshot(username,text)},status);
+ const {proof}=await submit('alpha','one');
+ await call(3,'saveProfile',{mobile:'',accounts:[{platform:'Instagram',username:'Alpha'}]});
+ await call(3,'submitEngagement',{task:(await tasks(3,taskKey))[0].id,username:'Alpha',screenshot:await screenshot('Alpha','shared')},409);
+ await call(1,'reviewEngagement',{submission:proof.id,status:'Approved'});
+ await submit('beta','two');
+ await submit('gamma','third account',409);
+ await call(1,'editEngagementTask',{...fresh,taskKey,usernamesPerMember:1,commentsPerId:4},409);
+ await submit('alpha','three');
+ await submit('alpha','over limit',409);
+ await submit('beta','four');
+ await submit('gamma','five',409);
+ await call(1,'editEngagementTask',{...legacy,taskKey:old.taskKey,title:'Original'});
+ assert.equal((await tasks(2,old.taskKey))[0].submission_limit,2);
+ assert.equal((await call(1,'finance?project=10')).earned,250);
+});
+
 test('archiving preserves work, screenshot files, salary claims, and finance totals',async t=>{
  const {db,call}=await setup(t);
  await call(1,'engagementTask',timedTask);

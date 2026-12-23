@@ -504,10 +504,28 @@ function expired(task,now=Date.now()){
  return !!task.end_date&&task.end_date<indiaDay();
 }
 function visibleTasks(rows,admin){
+ for(const row of rows)if(isUsernameTask(row))row.username_limit=row.submission_limit/row.comments_per_id;
  if(admin)return rows;
  const now=Date.now();
  return rows.filter(task=>(!task.task_state||task.task_state==='Active')&&
   ((!expired(task,now)&&now<taskWindowEnd(task))||Number(task.correction_until)>now));
+}
+
+// Original task keys are hexadecimal. Version new Instagram groups without
+// migrating historical rows or changing the IDs referenced by existing proofs.
+function isUsernameTask(task){
+ return task?.portal==='Instagram'&&task.task_key?.startsWith('ig2-');
+}
+async function checkUsernameSlot(task,key,exclude=null){
+ if(!isUsernameTask(task))return;
+ const rows=await all(`SELECT DISTINCT s.task,s.account_key FROM engagement_submissions s
+  JOIN engagement_tasks t ON t.id=s.task WHERE t.campaign=? AND t.task_key=?
+  AND (s.task=? OR s.account_key=?) AND s.status<>'Rejected' AND s.id<>?`,
+  task.campaign,task.task_key,task.id,key,exclude??-1);
+ if(rows.some(row=>row.task!==task.id))fail('Another member is using this username on this task. Choose a different username.',409);
+ const accounts=rows.filter(row=>row.task===task.id);
+ if(!accounts.some(row=>row.account_key===key)&&accounts.length>=task.submission_limit/task.comments_per_id)
+  fail('Use one of the usernames already selected for this task.',409);
 }
 
 // A post has one assignment per member. Keep the assignment IDs referenced by proofs.
@@ -532,9 +550,13 @@ async function saveEngagementTask(data,taskKey=null,urgent=false){
  const portal=field(data.portal,'Platform');
  if(!selectablePortals.includes(portal))fail('Choose a supported task platform.');
  const taskPay=payRate(data.taskPay);
- const submissionLimit=Number(data.submissionLimit);
- if(!Number.isSafeInteger(submissionLimit)||submissionLimit<1||submissionLimit>1000000)fail('Enter a task limit between 1 and 1,000,000.');
  const commentsPerId=portal==='Instagram'?commentLimit(data.commentsPerId??(previous?.portal==='Instagram'?previous.comments_per_id:1)):1;
+ const byUsername=previous?isUsernameTask(previous):portal==='Instagram'&&data.usernamesPerMember!==undefined;
+ if(byUsername&&(portal!=='Instagram'||data.usernamesPerMember===undefined))fail('Keep this Instagram task on Instagram and refresh the editor.',409);
+ if(!byUsername&&data.usernamesPerMember!==undefined)fail('This task uses a total submission limit.',409);
+ const units=Number(byUsername?data.usernamesPerMember:data.submissionLimit);
+ const submissionLimit=units*(byUsername?commentsPerId:1);
+ if(!Number.isSafeInteger(units)||units<1||!Number.isSafeInteger(submissionLimit)||submissionLimit>1000000)fail('Enter a total between 1 and 1,000,000 submissions per member.');
  const submissionMode=portal==='Instagram'&&data.submissionMode!=='link_only'?'screenshot':field(data.submissionMode,'Submission proof');
  if(!['screenshot','both','link_only'].includes(submissionMode))fail('Choose a valid proof requirement.');
  const targetUrl=field(data.targetUrl,'Post link',1800);
@@ -570,6 +592,12 @@ async function saveEngagementTask(data,taskKey=null,urgent=false){
  for(const member of selected)if(!allowed.has(member))fail('Choose active members assigned to this project.');
  const used=Math.max(0,...assignments.map(row=>Number(row.active_proofs)));
  if(assignments.some(row=>Number(row.proofs))){
+  if(byUsername&&units<previous.submission_limit/previous.comments_per_id){
+   const occupied=await get(`SELECT s.task FROM engagement_submissions s JOIN engagement_tasks t ON t.id=s.task
+    WHERE t.campaign=? AND t.task_key=? AND s.status<>'Rejected'
+    GROUP BY s.task HAVING COUNT(DISTINCT s.account_key)>? LIMIT 1`,project,taskKey,units);
+   if(occupied)fail('A member has already used more usernames than this limit.',409);
+  }
   if(portal==='Instagram'&&commentsPerId<previous.comments_per_id)await checkLimitChange(db,project,taskKey,commentsPerId);
   if(submissionLimit<used)fail('A member already submitted '+used+' proofs. Set the limit to at least '+used+'.',409);
   if(assignments.some(row=>Number(row.proofs)>0&&!selected.has(row.member)))fail('Members who submitted proof must remain on this task.',409);
@@ -578,7 +606,7 @@ async function saveEngagementTask(data,taskKey=null,urgent=false){
   }
  }
 
- const key=taskKey||randomBytes(16).toString('hex');
+ const key=taskKey||(byUsername?'ig2-':'')+randomBytes(16).toString('hex');
  const values=[title,instructions.trim(),portal,targetUrl,endDate,submissionMode,submissionLimit,commentsPerId,deadline,startDate,endDate,taskPay,window?.expires_at??null];
  if(previous){
   for(const row of assignments){
@@ -623,6 +651,7 @@ async function checkComment(data,user,editing){
  if(!task.assigned)fail('You are no longer assigned to this project.',403);
  const identity=commentIdentity(task,data.username,prior);
  if(!editing&&Number(task.submissions_used)>=task.submission_limit)fail('You have used all submissions for this task.',409);
+ await checkUsernameSlot(task,identity.key,prior?.id);
  const uploadTask=data.preparedProof?.task;
  if(uploadTask&&(identity.key!==data.preparedProof.accountKey||prior?.status!==data.preparedProof.previousStatus||prior?.evidence_hash!==data.preparedProof.previousHash)){
   fail('The account or proof changed during upload. Refresh and check your submission.',409);
@@ -847,6 +876,7 @@ const mutations = {
   if(!['Approved','Changes requested','Rejected'].includes(data.status))fail('Choose a review decision.');
   if(data.status===submission.status)fail('Choose a different status.',409);
   if(submission.status==='Rejected'){
+   await checkUsernameSlot(await get('SELECT * FROM engagement_tasks WHERE id=?',submission.task),submission.account_key);
    // A retry may already occupy the released member or shared account slot.
    const limits=await get("SELECT t.portal,t.submission_limit,t.comments_per_id,(SELECT COUNT(*) FROM engagement_submissions s WHERE s.task=t.id AND s.status<>'Rejected') AS used,(SELECT COUNT(*) FROM engagement_submissions s JOIN engagement_tasks o ON o.id=s.task WHERE o.campaign=t.campaign AND o.task_key=t.task_key AND o.portal=t.portal AND s.account_key=? AND s.status<>'Rejected') AS account_used FROM engagement_tasks t WHERE t.id=?",submission.account_key,submission.task);
    if(Number(limits.used)>=limits.submission_limit||(limits.portal==='Instagram'&&Number(limits.account_used)>=limits.comments_per_id))fail('This slot has already been used. Review the new submission instead.',409);
