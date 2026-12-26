@@ -42,9 +42,9 @@ export function commentIdentity(task,username,prior=null){
  if(task.submission_mode==='link_only'&&task.portal!=='Instagram'){
   return {username:prior?.username??null,key:prior?.account_key??null};
  }
- // Only a requested correction may move a proof to another saved account.
- if(prior?.account_key&&!(prior.status==='Changes requested'&&task.portal==='Instagram'&&username!==undefined&&username!==prior.username)){
-  if(username!==undefined&&username!==prior.username)fail('The username on an existing comment cannot be changed.',409);
+ const canSwitch=task.portal==='Instagram'&&['Submitted','Changes requested'].includes(prior?.status);
+ if(prior?.account_key&&(!canSwitch||username===undefined||accountKey(username)===prior.account_key)){
+  if(!canSwitch&&username!==undefined&&username!==prior.username)fail('The username on an existing comment cannot be changed.',409);
   return {username:prior.username,key:prior.account_key};
  }
  const key=accountKey(username);

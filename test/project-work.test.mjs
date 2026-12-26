@@ -125,10 +125,17 @@ test('Instagram username quotas multiply once and preserve earlier assignments a
  await call(3,'saveProfile',{mobile:'',accounts:[{platform:'Instagram',username:'Alpha'}]});
  await call(3,'submitEngagement',{task:(await tasks(3,taskKey))[0].id,username:'Alpha',screenshot:await screenshot('Alpha','shared')},409);
  await call(1,'reviewEngagement',{submission:proof.id,status:'Approved'});
- await submit('beta','two');
+ const {proof:second}=await submit('beta','two');
+ const move={submission:second.id,username:'gamma',screenshot:await screenshot('gamma','replacement')};
+ await call(2,'editEngagement',{...move,submission:proof.id},409);
+ const moved=await call(2,'editEngagement',move);
+ assert.equal(moved.proof.id,second.id);
+ assert.deepEqual(moved.commentAccounts.map(a=>a.usage[taskKey]||0),[1,0,1]);
+ await call(2,'editEngagement',{submission:second.id,username:'beta',screenshot:await screenshot('beta','two')});
  await submit('gamma','third account',409);
  await call(1,'editEngagementTask',{...fresh,taskKey,usernamesPerMember:1,commentsPerId:4},409);
  await submit('alpha','three');
+ await call(2,'editEngagement',{...move,username:'alpha'},409);
  await submit('alpha','over limit',409);
  await submit('beta','four');
  await submit('gamma','five',409);
@@ -368,7 +375,7 @@ test('post proofs require a profile handle and screenshot and enforce the shared
  await call(2,'submitEngagement',{...proof,username:'fake'},403);
  await call(2,'submitEngagement',proof);
  const submission=db.prepare('SELECT id FROM engagement_submissions').get().id;
- await call(2,'editEngagement',{submission,username:'other'},409);
+ await call(2,'editEngagement',{submission,username:'other'},403);
  await call(2,'editEngagement',{submission});
  const simultaneous=await Promise.all([api(2,'submitEngagement',proof),api(2,'submitEngagement',proof)]);
  assert.deepEqual(simultaneous.map(response=>response.status).sort(),[200,409]);
@@ -414,7 +421,7 @@ test('requested changes can transfer a full task slot to another saved Instagram
  await post(3,'busy');
  const {proof}=await post(2,'first');
  const edit={submission:proof.id,username:'second',screenshot:await screenshot('second')};
- await call(2,'editEngagement',edit,409);
+ await call(2,'editEngagement',{...edit,screenshot:await screenshot('first')},422);
  await call(1,'reviewEngagement',{submission:proof.id,status:'Changes requested',feedback:'Use correct ID'});
  await call(2,'editEngagement',{...edit,username:'busy'},409);
  await call(2,'editEngagement',{...edit,username:'unknown'},403);

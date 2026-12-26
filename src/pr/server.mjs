@@ -298,6 +298,8 @@ async function engagementProof(task,data,identity,previous){
  const signatures={png:bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])),jpeg:bytes[0]===255&&bytes[1]===216&&bytes[2]===255,webp:bytes.toString('ascii',0,4)==='RIFF'&&bytes.toString('ascii',8,12)==='WEBP'};
  if(!signatures[match[1]])fail('The uploaded file does not match its image type.');
  const imageHash=createHash('sha256').update(bytes).digest('hex');
+ if(previous?.account_key&&previous.account_key!==identity.key&&imageHash===previous.image_hash)
+  fail('Upload a different screenshot showing the new username.',422);
  // Validate the image without reading text or modifying the uploaded bytes.
  try{
   const image=sharp(bytes,{limitInputPixels:16000000,failOn:'error'});
