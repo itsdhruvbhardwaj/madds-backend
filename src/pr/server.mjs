@@ -520,14 +520,11 @@ function isUsernameTask(task){
 }
 async function checkUsernameSlot(task,key,exclude=null){
  if(!isUsernameTask(task))return;
- const rows=await all(`SELECT DISTINCT s.task,s.account_key FROM engagement_submissions s
+ const other=await get(`SELECT 1 AS used FROM engagement_submissions s
   JOIN engagement_tasks t ON t.id=s.task WHERE t.campaign=? AND t.task_key=?
-  AND (s.task=? OR s.account_key=?) AND s.status<>'Rejected' AND s.id<>?`,
+  AND s.task<>? AND s.account_key=? AND s.status<>'Rejected' AND s.id<>? LIMIT 1`,
   task.campaign,task.task_key,task.id,key,exclude??-1);
- if(rows.some(row=>row.task!==task.id))fail('Another member is using this username on this task. Choose a different username.',409);
- const accounts=rows.filter(row=>row.task===task.id);
- if(!accounts.some(row=>row.account_key===key)&&accounts.length>=task.submission_limit/task.comments_per_id)
-  fail('Use one of the usernames already selected for this task.',409);
+ if(other)fail('Another member is using this username on this task. Choose a different username.',409);
 }
 
 // A post has one assignment per member. Keep the assignment IDs referenced by proofs.
@@ -594,12 +591,6 @@ async function saveEngagementTask(data,taskKey=null,urgent=false){
  for(const member of selected)if(!allowed.has(member))fail('Choose active members assigned to this project.');
  const used=Math.max(0,...assignments.map(row=>Number(row.active_proofs)));
  if(assignments.some(row=>Number(row.proofs))){
-  if(byUsername&&units<previous.submission_limit/previous.comments_per_id){
-   const occupied=await get(`SELECT s.task FROM engagement_submissions s JOIN engagement_tasks t ON t.id=s.task
-    WHERE t.campaign=? AND t.task_key=? AND s.status<>'Rejected'
-    GROUP BY s.task HAVING COUNT(DISTINCT s.account_key)>? LIMIT 1`,project,taskKey,units);
-   if(occupied)fail('A member has already used more usernames than this limit.',409);
-  }
   if(portal==='Instagram'&&commentsPerId<previous.comments_per_id)await checkLimitChange(db,project,taskKey,commentsPerId);
   if(submissionLimit<used)fail('A member already submitted '+used+' proofs. Set the limit to at least '+used+'.',409);
   if(assignments.some(row=>Number(row.proofs)>0&&!selected.has(row.member)))fail('Members who submitted proof must remain on this task.',409);
