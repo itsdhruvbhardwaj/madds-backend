@@ -48,7 +48,7 @@ test('verified client admin manages reports without membership in the Socials ad
  assert.equal((await request('client','list',{},'client-report')).status,403);
 });
 
-test('period gains count older reels only between readings inside the IST date range',()=>{
+test('period gains include the opening interval and exclude the next IST day',()=>{
  const media=['old','new','unmeasured'].map(media=>({handle:'fan',media,day:media==='new'?'2026-12-19':'2026-12-18'}));
  const reading=(media,recorded_at,views)=>({handle:'fan',media,recorded_at,views,likes:0,comments:0});
  const samples=[
@@ -60,8 +60,33 @@ test('period gains count older reels only between readings inside the IST date r
   reading('unmeasured','2026-12-19T03:00:00Z',700)
  ];
  const result=reelGains(media,samples,'2026-12-19','2026-12-19');
- assert.deepEqual(result.reels.map(r=>r.views),[300,100,null]);
- assert.deepEqual(result.gainDays,[{day:'2026-12-19',views:400,likes:0,comments:0}]);
+ assert.deepEqual(result.reels.map(r=>r.views),[400,100,null]);
+ assert.deepEqual(result.gainDays,[{day:'2026-12-19',views:500,likes:0,comments:0}]);
+ assert.deepEqual(reelGains(media,samples,'2026-12-18','2026-12-19').gainDays.at(-1),result.gainDays[0]);
+});
+
+test('daily reel gains match weekly, monthly and overall reports across partial syncs',async t=>{
+ const db=new DatabaseSync(':memory:');
+ t.after(()=>db.close());
+ const adapter={exec:s=>db.exec(s)};
+ for(const method of ['get','run','all'])adapter[method]=(s,...args)=>db.prepare(s)[method](...args);
+ const {admin,report}=await clientReports(adapter,[{token:'mock',handle:'page'}]);
+ const email='test@example.com';
+ await admin({handle:'page',email,action:'grant'});
+ db.prepare("INSERT INTO page_media(handle,media,day) VALUES('page','1',?)").run(dayAt(-35));
+ const midnight=Date.parse(dayAt()+'T00:00:00+05:30');
+ const insert=db.prepare("INSERT INTO reel_readings VALUES('page','1',?,?,?,?)");
+ for(const [offset,v,l,c] of [[-86400001,50,10,5],[-1,100,null,6],[0,1756,12,5],[86400000,9999,500,100]]){
+  insert.run(new Date(midnight+offset).toISOString(),v,l,c);
+ }
+ const expected={day:dayAt(),views:1656,likes:2,comments:-1};
+ for(const filter of [{from:dayAt()},{from:dayAt(-6)},{from:dayAt(-29)},{from:dayAt().slice(0,8)+'01'},{overall:true}]){
+  const data=await report(email,filter);
+  assert.deepEqual(data.gainDays.at(-1),expected);
+  for(const metric of ['views','likes','comments']){
+   assert.equal(data.reels[0][metric],data.gainDays.reduce((n,d)=>n+(d[metric]??0),0));
+  }
+ }
 });
 
 test('latest reel scope uses publication time per page as of the selected end date',()=>{

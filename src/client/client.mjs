@@ -112,7 +112,20 @@ export async function clientReports(db,accounts=[],fetcher=fetch,env=process.env
   const end=new Date(Date.parse(to+'T00:00:00+05:30')+dayMs).toISOString();
   const media=await all('SELECT handle,media,day,link,published_at FROM page_media LEFT JOIN reel_publication USING(handle,media) WHERE '+scope,...handles);
   const selection=selectReels(media,to,reelScope,reelKey);
-  const snapshots=await all('SELECT * FROM reel_readings WHERE '+scope+' AND recorded_at>=? AND recorded_at<? ORDER BY recorded_at',...handles,start,end);
+  // A partial sync can leave each metric with a different last valid reading.
+  const prior=['views','likes','comments'].map(metric=>`(
+   SELECT p.recorded_at FROM reel_readings p
+   WHERE p.handle=k.handle AND p.media=k.media AND p.recorded_at<?
+    AND p.${metric} BETWEEN 0 AND 9007199254740991
+   ORDER BY p.recorded_at DESC LIMIT 1)`);
+  const snapshots=await all(`WITH period AS (
+   SELECT * FROM reel_readings WHERE ${scope} AND recorded_at>=? AND recorded_at<?
+  )
+  SELECT * FROM period
+  UNION ALL
+  SELECT r.* FROM (SELECT DISTINCT handle,media FROM period) k
+  JOIN reel_readings r ON r.handle=k.handle AND r.media=k.media
+   AND r.recorded_at IN (${prior.join(',')})`,...handles,start,end,start,start,start);
   return {...reelGains(selection.media,snapshots,from,to),reelOptions:selection.options,reelScope,reelKey:selection.selected,unranked:selection.unranked};
  }
  async function pages(){
@@ -377,7 +390,7 @@ export async function workbook(report){
  for(const [handle,rows] of grouped)summary.addRow(total(handle,rows));
  const grand=summary.addRow(total('Total',report.reels));
  grand.font={bold:true};
- summary.addRow(['Net gains observed between readings inside the selected period. Older reels need two valid readings.']);
+ summary.addRow(['Net changes are credited to the later reading’s IST date. Each metric uses its last valid reading, even before the period.']);
  summary.addRow(['Missing metrics are blank and excluded. Account Insights uses a separate metric scope.']);
  summary.addRow(['Reel scope',report.reelScope||'all']);
  if(report.unranked?.length)summary.addRow(['Publication time unavailable for '+report.unranked.join(', ')]);

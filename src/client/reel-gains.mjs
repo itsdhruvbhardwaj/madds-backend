@@ -31,14 +31,13 @@ export function selectReels(media,to,scope,selected=''){
  return {options,selected:'',media:result,unranked};
 }
 
-// Only attribute changes between observations inside the selected interval.
-// An older reel with no opening observation must not be counted as new views.
+// Attribute each change to its later reading, independent of the filter start.
 export function reelGains(media,snapshots,from,to){
  const start=startOf(from),end=startOf(to)+86400000;
  const grouped=new Map();
  for(const reading of snapshots){
   const time=Date.parse(reading.recorded_at);
-  if(!Number.isFinite(time)||time<start||time>=end)continue;
+  if(!Number.isFinite(time)||time>=end)continue;
   const key=JSON.stringify([reading.handle,reading.media]);
   if(!grouped.has(key))grouped.set(key,[]);
   grouped.get(key).push({...reading,time});
@@ -47,28 +46,34 @@ export function reelGains(media,snapshots,from,to){
  for(const item of media){
   if(item.day>to)continue;
   const readings=(grouped.get(JSON.stringify([item.handle,item.media]))||[]).sort((a,b)=>a.time-b.time);
-  const createdInRange=item.day>=from&&item.day<=to;
-  const row={handle:item.handle,media:item.media,day:item.day,link:item.link,published_at:item.published_at??null,updated:readings.at(-1)?.recorded_at??null,
-   baseline:createdInRange?'Publication':readings[0]?.recorded_at??null,
-   coverage:createdInRange&&readings.length?'Since publication':readings.length>=2?'Between recorded readings':'Awaiting readings'};
+  const latest=readings.at(-1);
+  const row={handle:item.handle,media:item.media,day:item.day,link:item.link,published_at:item.published_at??null,
+   updated:latest?.time>=start?latest.recorded_at:null,baseline:null,coverage:'Awaiting readings'};
+  const bases=new Set();
   for(const metric of keys){
-   let previous=createdInRange?0:null,total=null;
+   let previous=null,total=null;
    for(const reading of readings){
     const value=numeric(reading[metric]);
     if(value===null)continue;
-    if(previous!==null){
-     const delta=value-previous;
+    const day=istDay(reading.time);
+    if(day<item.day)continue;
+    // Only use zero when the first observation is on publication day.
+    if(reading.time>=start&&(previous||day===item.day)){
+     if(total===null)bases.add(previous?.recorded_at??'Publication');
+     const delta=value-(previous?.value??0);
      total=(total??0)+delta;
-     const day=istDay(reading.time);
      if(!days.has(day))days.set(day,{day,views:null,likes:null,comments:null});
      const bucket=days.get(day);
      bucket[metric]=(bucket[metric]??0)+delta;
     }
-    previous=value;
+    previous={value,recorded_at:reading.recorded_at};
    }
    row[metric]=total;
   }
-  if(row.views==null&&row.likes==null&&row.comments==null)row.coverage='Awaiting readings';
+  if(bases.size){
+   row.baseline=bases.has('Publication')?'Publication':[...bases].sort()[0];
+   row.coverage=bases.size>1?'Start varies by metric':row.baseline==='Publication'?'Since publication':'Between recorded readings';
+  }
   reels.push(row);
  }
  return {reels,gainDays:[...days.values()].sort((a,b)=>a.day.localeCompare(b.day))};
