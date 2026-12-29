@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 // Run the actual HTTP handlers with isolated SQLite data and no external requests.
-export async function studio({initialSql,scan=false,clientAuth=false}={}){
+export async function studio({initialSql,scan=false,clientAuth=false,loadTest=false,adminAuth=false}={}){
  const directory=mkdtempSync(join(tmpdir(),'madds-test-'));
  if(initialSql){
   const existing=new DatabaseSync(join(directory,'desk.sqlite'));
@@ -22,6 +22,13 @@ export async function studio({initialSql,scan=false,clientAuth=false}={}){
  await new Promise(resolve=>probe.close(resolve));
  const origin='http://127.0.0.1:'+port;
  const script=`globalThis.fetch=async (url,{body})=>{
+  if(process.env.IG_ACCOUNTS && String(url).startsWith('https://graph.instagram.com/')){
+   await new Promise(resolve=>setTimeout(resolve,15));
+   const path=new URL(url).pathname;
+   if(path.endsWith('/me'))return Response.json({id:'123',username:'fan',followers_count:600});
+   if(path.endsWith('/media'))return Response.json({data:Array.from({length:60},(_,i)=>({id:String(i+500),media_product_type:'REELS',permalink:'https://www.instagram.com/reel/test'+i+'/',timestamp:new Date().toISOString(),like_count:2,comments_count:1}))});
+   return Response.json({data:['views','likes','comments'].map(name=>({name,total_value:{value:80}}))});
+  }
   if(url==='https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=mock'){
    const {idToken}=JSON.parse(body);
    const {sub}=JSON.parse(Buffer.from(idToken.split('.')[1],'base64url'));
@@ -38,8 +45,8 @@ export async function studio({initialSql,scan=false,clientAuth=false}={}){
  import('./src/${clientAuth?"client":"pr"}/server.mjs');`;
  const child=spawn(process.execPath,['-e',script],{
   cwd:fileURLToPath(new URL('../',import.meta.url)),windowsHide:true,stdio:['ignore','pipe','inherit'],
-  env:{...process.env,OPENROUTER_API_KEY:scan?'test':'',PORT:String(port),PR_ORIGIN:origin,RENDER:'false',PR_DATA_DIR:directory,DATABASE_URL:'',
-   IG_ACCOUNTS:'',...(clientAuth?{CLIENT_ADMIN_EMAILS:'manager@example.com',FIREBASE_PROJECT_ID:'mock',FIREBASE_APP_ID:'mock',
+  env:{...(loadTest?{SystemRoot:process.env.SystemRoot,TEMP:directory,TMP:directory}:process.env),OPENROUTER_API_KEY:scan?'test':'',PORT:String(port),PR_ORIGIN:origin,RENDER:'false',PR_DATA_DIR:directory,DATABASE_URL:'',
+   IG_ACCOUNTS:loadTest&&clientAuth?'[{"handle":"fan","token":"mock"}]':'',...(clientAuth||adminAuth?{CLIENT_ADMIN_EMAILS:'manager@example.com',FIREBASE_PROJECT_ID:'mock',FIREBASE_APP_ID:'mock',
    FIREBASE_AUTH_DOMAIN:'mock.firebaseapp.com',FIREBASE_API_KEY:'mock'}:{}),PR_ADMIN_EMAILS:'admin@example.com',CLOUDINARY_CLOUD_NAME:'mock',CLOUDINARY_API_KEY:'mock',CLOUDINARY_API_SECRET:'mock'}
  });
  let db;
@@ -70,13 +77,13 @@ export async function studio({initialSql,scan=false,clientAuth=false}={}){
    cookies[id]='pr_session_'+role+'='+token;
   }
   function api(id,path,data,active=false){
-   const headers={'X-PR-Portal':id===1?'admin':'team',cookie:cookies[id],origin};
+   const headers={'X-PR-Portal':id===1||id==='delegate'?'admin':'team',cookie:cookies[id],origin};
    if(active)headers['X-PR-Activity']='1';
    if(data instanceof FormData)return fetch(origin+'/api/'+path,{headers,method:'POST',body:data});
    headers['Content-Type']='application/json';
    return fetch(origin+'/api/'+path,{headers,method:data?'POST':'GET',body:JSON.stringify(data)});
   }
   const today=new Date(Date.now()+19800000).toISOString().slice(0,10);
-  return {db,api,today,close};
+  return {db,api,today,close,pid:child.pid,cookies};
  }catch(error){await close();throw error;}
 }

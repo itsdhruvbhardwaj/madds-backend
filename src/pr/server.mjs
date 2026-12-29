@@ -1,3 +1,4 @@
+import {accessSchema,accessControl,permitted,restrictState} from './admin-access.mjs';
 import {paymentSchema,workMonth,lastClosed,payrollRows,projectEarnings,recordPayments,remind} from './payroll.mjs';
 import {fail,field,emailField,googleIdentity,body,json,firebase,configured} from '../shared/http.mjs';
 import {openDatabase} from '../shared/database.mjs';
@@ -118,6 +119,8 @@ const portals = {
 };
 const selectablePortals=Object.keys(portals).filter(name=>!['Other','Careers360','CollegeDekho'].includes(name));
 const admins = new Set((process.env.PR_ADMIN_EMAILS ?? '').split(',').map(email=>email.trim().toLowerCase()).filter(Boolean));
+const ownerEmail=process.env.PR_OWNER_EMAIL?.trim().toLowerCase()||(admins.size===1?[...admins][0]:null);
+const acl=accessControl(db,admins,ownerEmail);
 startup('Validating configuration');
 const deployedOrigin = process.env.PR_ORIGIN || (hosted ? process.env.RENDER_EXTERNAL_URL : 'http://127.0.0.1:5190');
 const temporaryPreview = hosted && process.env.PR_TEMPORARY_PREVIEW === 'true' && !process.env.PR_DATA_DIR && !db.postgres;
@@ -174,6 +177,9 @@ await db.transaction(async()=>{
 });
 }
 const dayMs = 86400000;
+// Provision only the two independent access tables on writable deployments.
+// Existing workspaces do not need to rerun the legacy data migrations.
+if(!readOnly)await db.transaction(()=>db.exec(accessSchema));
 const notices=readOnly?null:await db.transaction(()=>notifications(db,origin.startsWith('https:')?origin:'https://socials.maddsofficial.com'));
 const sessionIdle=7*dayMs, sessionLifetime=30*dayMs;
 const indiaOffset = 330*60000;
@@ -548,7 +554,7 @@ async function saveEngagementTask(data,taskKey=null,urgent=false){
  if(typeof instructions!=='string'||instructions.length>1500)fail('Task instructions must be text up to 1,500 characters.');
  const portal=field(data.portal,'Platform');
  if(!selectablePortals.includes(portal))fail('Choose a supported task platform.');
- const taskPay=payRate(data.taskPay);
+ const taskPay=data.keepPay?(previous?.pay_paise??null):payRate(data.taskPay);
  const commentsPerId=portal==='Instagram'?commentLimit(data.commentsPerId??(previous?.portal==='Instagram'?previous.comments_per_id:1)):1;
  const byUsername=previous?isUsernameTask(previous):portal==='Instagram'&&data.usernamesPerMember!==undefined;
  if(byUsername&&(portal!=='Instagram'||data.usernamesPerMember===undefined))fail('Keep this Instagram task on Instagram and refresh the editor.',409);
@@ -674,6 +680,7 @@ async function savedProof(task,id,prior){
 }
 
 const mutations = {
+ subAdmin:acl.save,
  recordTransaction(data,user){return recordTransaction(db,user,data,indiaDay());},
  voidTransaction(data,user){return voidTransaction(db,user,data,indiaDay());},
  saveProfile(data,user){return saveProfile(db,user,data);},
@@ -716,7 +723,7 @@ const mutations = {
 
  async members(data) {
   const email=emailField(data.email);
-  if(admins.has(email))fail('This email has Admin access. Use a different Google account to grant Team access.',409);
+  if(admins.has(email)||await get('SELECT email FROM admin_grants WHERE email=?',email))fail('This email has Admin access. Use a different Google account to grant Team access.',409);
   if(await get('SELECT id FROM users WHERE email=?',email))fail('This email is already linked to a workspace account.',409);
   if(data.member){
    const existing=await get("SELECT id FROM users WHERE role='team' AND email IS NULL AND archived_at IS NULL AND id=?",Number(data.member));
@@ -789,12 +796,12 @@ const mutations = {
  },
  async editProject(data){
   const id=Number(data.campaign);
-  const project=await get('SELECT duration_target,start_date,end_date,task_based FROM campaigns WHERE id=?',id);
+  const project=await get('SELECT duration_target,start_date,end_date,task_based,pay_paise FROM campaigns WHERE id=?',id);
   if(!project)fail('Project unavailable.',404);
   await run('UPDATE campaigns SET working_days=NULL WHERE id=?',id);
   const taskBased=data.taskBased===true||data.taskBased==='true';
   await run('DELETE FROM monthly_targets WHERE campaign=? AND month=?',id,data.month);
-  await run('UPDATE campaigns SET duration_target=NULL,task_based=?,pay_paise=? WHERE id=?',taskBased?1:0,taskBased?payRate(data.projectPay):null,id);
+  await run('UPDATE campaigns SET duration_target=NULL,task_based=?,pay_paise=? WHERE id=?',taskBased?1:0,data.keepPay?project.pay_paise:taskBased?payRate(data.projectPay):null,id);
   if(!taskBased)await savePlatforms(id,data.portalLimits);
   await run('UPDATE campaigns SET platform_plan=? WHERE id=?',taskBased?0:1,id);
   for(const member of new Set(data.removeMembers||[])){
@@ -1084,6 +1091,7 @@ const handleRequest = (async (req,res) => {
   if (req.method === 'GET' && path === '/health') {
    // The public workspace picker can wait for readiness without sending credentials.
    res.setHeader('Access-Control-Allow-Origin','*');
+   if(process.env.RENDER_GIT_COMMIT)res.setHeader('X-Release',process.env.RENDER_GIT_COMMIT.slice(0,8));
    try {await get('SELECT 1');return json(res,200,readOnly?{ok:true,service:'pr',readOnly:true}:{ok:true});}
    catch{return json(res,503,{ok:false});}
   }
@@ -1105,11 +1113,12 @@ const handleRequest = (async (req,res) => {
     const now=Date.now();
     await db.transaction(async ()=>{
      let user=await get('SELECT id,role,active,firebase_uid FROM users WHERE email=?',email);
-     if(data.role==='admin'&&admins.has(email)&&!user){
+     const authorized=admins.has(email)||Boolean(await get('SELECT email FROM admin_grants WHERE email=?',email));
+     if(data.role==='admin'&&authorized&&!user){
       await run("INSERT INTO users(name,role,password,email) VALUES(?,'admin','',?)",email,email);
       user=await get('SELECT id,role,active,firebase_uid FROM users WHERE email=?',email);
      }
-     if(user?.role!==data.role || !user.active || (user.role==='admin')!==admins.has(email)){
+     if(user?.role!==data.role || !user.active || (user.role==='admin')!==authorized){
       fail(data.role==='team' ? 'Ask an admin to grant Team access to this Google account.' : 'This Google account is not on the Admin access list.',403);
      }
      const linked=await get('SELECT id FROM users WHERE firebase_uid=?',uid);
@@ -1126,7 +1135,18 @@ const handleRequest = (async (req,res) => {
   const findSessionUser=()=>get('SELECT u.id,u.name,u.role,u.email,u.monthly_capacity,s.expires,s.absolute_expiry FROM users u JOIN oauth_sessions s ON s."user"=u.id WHERE s.token=? AND s.expires>? AND u.active=1 AND u.role=?',hash,Date.now(),role);
   const sessionUser=await findSessionUser();
   const {expires,absolute_expiry,...user}=sessionUser||{};
-  if(!user?.email || (user.role==='admin')!==admins.has(user.email))fail('Sign in to continue.',401);
+  if(!user?.email || (user.role==='team'&&admins.has(user.email)))fail('Sign in to continue.',401);
+  if(path==='/api/admin-directory'&&!acl.isOwner(user))fail('Owner access required.',403);
+  const grant=await acl.access(user);
+  if(user.role==='admin'){
+   user.owner=acl.isOwner(user);
+   user.tabs=grant;
+   permitted(grant,path.slice(5));
+   if(path==='/api/subAdmin'&&!user.owner)fail('Owner access required.',403);
+   if(path==='/api/admin-directory'&&req.method==='GET'){
+    return json(res,200,await acl.directory());
+   }
+  }
   // Background refreshes do not count as activity. Limit renewal writes to once per hour.
   const activeRequest=req.headers['x-pr-activity']==='1'||req.method==='POST';
   const now=Date.now();
@@ -1138,7 +1158,7 @@ const handleRequest = (async (req,res) => {
     if(updated.changes)issueCookie(token,next-now);
    }
   }
-  if(req.method==='GET' && path==='/api/revision')return json(res,200,{...(await get('SELECT version FROM workspace_revision WHERE slot=1')),today:indiaDay()});
+  if(req.method==='GET' && path==='/api/revision')return json(res,200,{...(await get('SELECT version FROM workspace_revision WHERE slot=1')),tabs:grant??undefined,today:indiaDay()});
   if(req.method==='GET' && path==='/api/engagement-evidence'){
    const id=Number(new URL(req.url,origin).searchParams.get('id'));
    const evidence=await get('SELECT s.evidence,s.cloud_id,t.member FROM engagement_submissions s JOIN engagement_tasks t ON t.id=s.task WHERE s.id=?',id);
@@ -1162,11 +1182,13 @@ const handleRequest = (async (req,res) => {
      const current=await findSessionUser();
      if(!current)fail('Your session ended. Sign in again.',401);
      if(admin){
+      permitted(await acl.access(current),'notifications');
       let announcement;
       if(data.action==='general')announcement=await notices.general(data);
       else if(data.action==='remind')await notices.remindUnopened(data);
       else fail('Invalid notification action.',403);
       await run('UPDATE workspace_revision SET version=version+1 WHERE slot=1');
+      await acl.audit(current,'notifications.'+data.action,data);
       return {ok:true,...announcement};
      }else if(['general','remind'].includes(data.action))fail('Admin access required.',403);
      else if(data.action==='register')await notices.register(current,data);
@@ -1188,6 +1210,7 @@ const handleRequest = (async (req,res) => {
   }
   if(req.method==='GET'&&path==='/api/profile'){
    const profile=await readProfile(db,user,routeURL.searchParams.get('member'));
+   if(grant&&!grant.includes('Social Accounts'))profile.accounts=[];
    if(admin)profile.taskStats=await memberTaskStats(db,profile.id,indiaDay());
    return json(res,200,profile);
   }
@@ -1198,7 +1221,10 @@ const handleRequest = (async (req,res) => {
     const data=await body(req);
     const current=await findSessionUser();
     if(!current)fail('Your session ended. Sign in again.',401);
-    return json(res,200,await sendTeamMail(db,current,data));
+    permitted(await acl.access(current),'team-mail');
+    const sent=await sendTeamMail(db,current,data);
+    await acl.audit(current,'team-mail',{});
+    return json(res,200,sent);
    }
   }
   if(req.method==='GET'&&path==='/api/member-report'){
@@ -1285,11 +1311,11 @@ const handleRequest = (async (req,res) => {
      if(row.member===user.id)usage.set(key+'/mine',Number(row.used));
     }
    }
-   return json(res,200,{
+   return json(res,200,restrictState({
     version:(await get('SELECT version FROM workspace_revision WHERE slot=1')).version,user, portals:selectablePortals,
     notificationUnread:admin?undefined:await notices.unread(user.id),
-    claims:await listClaims(admin?null:user.id),salaryBanks,closedThrough:lastClosed(today),
-    payroll:admin?await payrollRows(db):undefined,
+    claims:grant&&!grant.includes('Salary')?[]:await listClaims(admin?null:user.id),salaryBanks,closedThrough:lastClosed(today),
+    payroll:admin&&(!grant||grant.includes('Salary'))?await payrollRows(db):undefined,
     salaryProjects:admin?undefined:await projectEarnings(db,user.id),
     reuseBank:admin?undefined:await get('SELECT claim_id AS id,bank,substr(account_number,length(account_number)-3,4) AS ending FROM salary_claims WHERE member=? ORDER BY claimed_on DESC,claim_id DESC LIMIT 1',user.id),
     salary:admin?undefined:(await all('SELECT month,approved,paise FROM salary_months WHERE member=? ORDER BY month DESC',user.id)).map(row=>monthlySalary(row.month,row.approved,row.paise)),
@@ -1337,7 +1363,7 @@ const handleRequest = (async (req,res) => {
     engagementTasks:visibleTasks(await all("SELECT t.*,COALESCE(t.pay_paise,c.pay_paise,250) AS effective_pay_paise,c.title AS \"campaignTitle\",u.name,u.archived_at AS member_archived_at,(SELECT MAX(s.correction_until) FROM engagement_submissions s WHERE s.task=t.id AND s.status='Changes requested') AS correction_until FROM engagement_tasks t JOIN campaigns c ON t.campaign=c.id JOIN users u ON t.member=u.id WHERE t.deleted=0 "+(admin?'':'AND t.member=? ')+'ORDER BY t.id DESC',...scope),admin),
     engagementSubmissions:await all(proofQuery+(admin?'':'WHERE t.member=? ')+'ORDER BY s.id DESC',...scope),
     serverTime:Date.now()
-   });
+   },grant));
   }
   if (req.method === 'POST' && path === '/api/logout') {
    const data=await body(req);
@@ -1367,7 +1393,14 @@ const handleRequest = (async (req,res) => {
    result = await db.transaction(async ()=>{
    const current=await findSessionUser();
    if(!current)fail('Your session ended. Sign in again.',401);
+   const live=await acl.access(current);
+   permitted(live,action);
+   if(live&&!live.includes('Finance')){
+    if(data.taskPay||data.projectPay)fail('Finance access required to set pay.',403);
+    data.keepPay=true;
+   }else data.keepPay=false;
    const value=await mutations[action](data,current);
+   await acl.audit(current,action,data);
    if(action!=='saveDraft')await run('UPDATE workspace_revision SET version=version+1 WHERE slot=1');
    return value;
   });
