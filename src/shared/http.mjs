@@ -52,7 +52,7 @@ async function body(req,allowScreenshot=false) {
   const screenshot=form.get('screenshotFile');
   if(!(screenshot instanceof File))fail('Choose a screenshot.');
   const result={screenshot};
-  for(const name of ['task','submission','username','link']){
+  for(const name of ['task','submission','username','link','assignedComment']){
    if(typeof form.get(name)==='string')result[name]=form.get(name);
   }
   return result;

@@ -97,7 +97,7 @@ export function restrictState(s,grant){
   }else if(!projects&&!tasks&&!review)s[key]=select(s[key],'id campaign member task_key status task_state start_date end_date due expires_at urgent_deadline submission_limit member_archived_at correction_until');
  }
  if(!review)for(const key of ['submissions','engagementSubmissions']){
-  s[key]=projects||tasks||progress?select(s[key],'id task member campaign status portal task_key correction_until task_deleted created'):
+  s[key]=projects||tasks||progress?select(s[key],'id task member campaign status portal task_key correction_until task_deleted created'+(key==='engagementSubmissions'&&(projects||tasks)?' assigned_comment':'')):
    has('Overview')?select(s[key],'campaign status'):[];
  }
  return s;

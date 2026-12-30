@@ -143,14 +143,14 @@ await db.transaction(async ()=>{
  await ensureColumns('oauth_sessions',{absolute_expiry:'BIGINT'});
  await ensureColumns('project_members',{platforms:'TEXT',allocation:'INTEGER',joined_on:'TEXT'});
  await ensureColumns('tasks',{assigned_on:'TEXT',urgent_deadline:'TEXT',expires_at:'TEXT'});
- await ensureColumns('engagement_tasks',{task_state:"TEXT NOT NULL DEFAULT 'Active'",expires_at:'TEXT',instructions:"TEXT NOT NULL DEFAULT ''",comments_per_id:'INTEGER NOT NULL DEFAULT 1',deleted:'INTEGER NOT NULL DEFAULT 0',submission_limit:'INTEGER',submission_mode:"TEXT NOT NULL DEFAULT 'legacy'",urgent_deadline:'TEXT',start_date:'TEXT',end_date:'TEXT',pay_paise:'INTEGER'});
+ await ensureColumns('engagement_tasks',{assigned_comments:'TEXT',task_state:"TEXT NOT NULL DEFAULT 'Active'",expires_at:'TEXT',instructions:"TEXT NOT NULL DEFAULT ''",comments_per_id:'INTEGER NOT NULL DEFAULT 1',deleted:'INTEGER NOT NULL DEFAULT 0',submission_limit:'INTEGER',submission_mode:"TEXT NOT NULL DEFAULT 'legacy'",urgent_deadline:'TEXT',start_date:'TEXT',end_date:'TEXT',pay_paise:'INTEGER'});
  await run("UPDATE engagement_tasks SET start_date=substr(created,1,10) WHERE start_date IS NULL");
  await run("UPDATE engagement_tasks SET end_date=due WHERE end_date IS NULL");
  await run(`UPDATE engagement_tasks SET submission_limit=CASE
   WHEN (SELECT COUNT(*) FROM engagement_submissions s WHERE s.task=engagement_tasks.id)>COALESCE((SELECT daily_limit FROM portal_limits p WHERE p.campaign=engagement_tasks.campaign AND p.portal=engagement_tasks.portal),1)
   THEN (SELECT COUNT(*) FROM engagement_submissions s WHERE s.task=engagement_tasks.id)
   ELSE COALESCE((SELECT daily_limit FROM portal_limits p WHERE p.campaign=engagement_tasks.campaign AND p.portal=engagement_tasks.portal),1) END WHERE submission_limit IS NULL`);
- await ensureColumns('engagement_submissions',{ai_scan:'TEXT',ocr_review:'TEXT',comment_text:'TEXT',username:'TEXT',account_key:'TEXT',link:'TEXT',cloud_id:'TEXT',image_hash:'TEXT',approved_month:'TEXT',awarded_paise:'INTEGER',correction_until:'BIGINT'});
+ await ensureColumns('engagement_submissions',{assigned_comment:'TEXT',ai_scan:'TEXT',ocr_review:'TEXT',comment_text:'TEXT',username:'TEXT',account_key:'TEXT',link:'TEXT',cloud_id:'TEXT',image_hash:'TEXT',approved_month:'TEXT',awarded_paise:'INTEGER',correction_until:'BIGINT'});
  await db.exec('CREATE INDEX IF NOT EXISTS comment_usage ON engagement_submissions(task,account_key)');
  await db.exec('CREATE INDEX IF NOT EXISTS proof_cloud_id ON engagement_submissions(cloud_id) WHERE cloud_id IS NOT NULL');
  await ensureColumns('submissions',{approved_month:'TEXT',correction_until:'BIGINT'});
@@ -533,6 +533,42 @@ async function checkUsernameSlot(task,key,exclude=null){
  if(other)fail('Another member is using this username on this task. Choose a different username.',409);
 }
 
+// Each member owns an ordered list. The proof snapshots the exact text, including on rejection.
+async function commentPlan(data,portal,selected,assignments,limit){
+ const existing=assignments.some(r=>r.assigned_comments);
+ if(!existing && data.commentPlan==null)return null;
+ if(portal!=='Instagram'||!Array.isArray(data.commentPlan))fail('Keep assigned comments on Instagram. Refresh the task editor.');
+ if(!existing&&assignments.some(r=>Number(r.proofs)))fail('Cannot add assigned comments after submissions have started.',409);
+ const plan=new Map(),seen=new Set();
+ const old=new Map(assignments.map(r=>[r.member,r]));
+ for(const entry of data.commentPlan){
+  const id=entry?.member,lines=entry?.lines;
+  if(!selected.has(id)||plan.has(id)||!Array.isArray(lines)||lines.length!==limit)fail('Provide one comment per submission for each selected member.');
+  const row=old.get(id);
+  const original=JSON.parse(row?.assigned_comments||'[]');
+  if(JSON.stringify(entry.original??[])!==JSON.stringify(original))fail('Comment assignments changed. Refresh the task.',409);
+  for(const line of lines){
+   if(typeof line!=='string'||!line.trim()||line!==line.trim()||/[\r\n]/.test(line)||line.length>2200)fail('Use one non-empty comment per line, up to 2,200 characters.');
+   const key=line.normalize('NFKC').replace(/[\u200B\uFEFF]/g,'').replace(/\s+/g,' ').trim().toLowerCase();
+   if(!key||seen.has(key))fail('Each assigned comment must be unique.');
+   seen.add(key);
+  }
+  if(row&&Number(row.proofs)){
+   const proofs=await all('SELECT assigned_comment FROM engagement_submissions WHERE task=?',row.id);
+   if(proofs.some(p=>!lines.includes(p.assigned_comment)))fail('Keep all comments with proof on their original member.',409);
+  }
+  plan.set(id,JSON.stringify(lines));
+ }
+ if(plan.size!==selected.size)fail('Missing comment assignments. Refresh the task.');
+ return plan;
+}
+async function validateAssignedComment(task,line){
+ if(!task.assigned_comments)return;
+ if(!JSON.parse(task.assigned_comments).includes(line))fail('Choose one of your assigned comments.',409);
+ if(await get("SELECT id FROM engagement_submissions WHERE task=? AND assigned_comment=? AND status<>'Rejected'",task.id,line))
+  fail('This comment already has a submission.',409);
+}
+
 // A post has one assignment per member. Keep the assignment IDs referenced by proofs.
 async function saveEngagementTask(data,taskKey=null,urgent=false){
  const project=Number(data.campaign);
@@ -605,6 +641,7 @@ async function saveEngagementTask(data,taskKey=null,urgent=false){
   }
  }
 
+ const plan=await commentPlan(data,portal,selected,assignments,submissionLimit);
  const key=taskKey||(byUsername?'ig2-':'')+randomBytes(16).toString('hex');
  const values=[title,instructions.trim(),portal,targetUrl,endDate,submissionMode,submissionLimit,commentsPerId,deadline,startDate,endDate,taskPay,window?.expires_at??null];
  if(previous){
@@ -613,6 +650,8 @@ async function saveEngagementTask(data,taskKey=null,urgent=false){
     await notices.taskEvent('post',row.id,'cancelled','Task assignment removed');
     await run('DELETE FROM engagement_tasks WHERE id=?',row.id);
    }
+   if(plan?.has(row.member)&&plan.get(row.member)!==row.assigned_comments)
+    await run('UPDATE engagement_tasks SET assigned_comments=? WHERE id=?',plan.get(row.member),row.id);
    selected.delete(row.member);
   }
   await run('UPDATE engagement_tasks SET title=?,instructions=?,portal=?,target_url=?,due=?,submission_mode=?,submission_limit=?,comments_per_id=?,urgent_deadline=?,start_date=?,end_date=?,pay_paise=?,expires_at=? WHERE campaign=? AND task_key=? AND deleted=0',...values,project,key);
@@ -623,6 +662,7 @@ async function saveEngagementTask(data,taskKey=null,urgent=false){
  }
  for(const member of selected){
   const inserted=await get('INSERT INTO engagement_tasks(campaign,task_key,member,title,instructions,portal,target_url,due,submission_mode,submission_limit,comments_per_id,urgent_deadline,start_date,end_date,pay_paise,expires_at,task_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id',project,key,member,...values,previous?.task_state??'Active');
+  if(plan)await run('UPDATE engagement_tasks SET assigned_comments=? WHERE id=?',plan.get(member),inserted.id);
   await notices.taskEvent('post',inserted.id,'assigned','New task assigned');
  }
  return {taskKey:key};
@@ -658,11 +698,12 @@ async function checkComment(data,user,editing){
  if(uploadTask&&(task.task_key!==uploadTask.task_key||task.portal!==uploadTask.portal||task.target_url!==uploadTask.target_url||proofMode(task)!==proofMode(uploadTask))){
   fail('The task changed during upload. Refresh and check the post before submitting.',409);
  }
+ if(!editing)await validateAssignedComment(task,data.assignedComment);
  return {task,prior,identity};
 }
 
 // Share the workspace projection so the save response never exposes storage credentials or private URLs.
-const proofQuery=`SELECT s.id,s.task,s.format,s.username,s.comment_text,s.ocr_review,s.ai_scan,
+const proofQuery=`SELECT s.assigned_comment,s.id,s.task,s.format,s.username,s.comment_text,s.ocr_review,s.ai_scan,
  COALESCE(s.link,CASE WHEN s.format='link' THEN s.evidence END) AS evidence,s.link,s.evidence_hash,s.status,s.feedback,s.created,s.correction_until,
  t.task_key,t.deleted AS task_deleted,t.urgent_deadline,t.campaign,t.member,t.title,t.portal,t.target_url,t.due,t.submission_mode,
  t.status AS task_status,u.name,c.title AS "campaignTitle",
@@ -843,7 +884,7 @@ const mutations = {
  async submitEngagement(data,user){
   const {task,identity}=await checkComment(data,user,false);
   const proof=data.preparedProof;
-  const inserted=await get('INSERT INTO engagement_submissions(task,format,evidence,evidence_hash,link,cloud_id,image_hash,username,account_key,comment_text,ocr_review,ai_scan) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id',task.id,proof.format,proof.evidence,proof.evidenceHash,proof.link,proof.cloudId,proof.imageHash,identity.username,identity.key,proof.comment,proof.review,proof.scan);
+  const inserted=await get('INSERT INTO engagement_submissions(task,format,evidence,evidence_hash,link,cloud_id,image_hash,username,account_key,comment_text,ocr_review,ai_scan,assigned_comment) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id',task.id,proof.format,proof.evidence,proof.evidenceHash,proof.link,proof.cloudId,proof.imageHash,identity.username,identity.key,proof.comment,proof.review,proof.scan,task.assigned_comments?data.assignedComment:null);
   await run("UPDATE engagement_tasks SET status='Submitted' WHERE id=?",task.id);
   return savedProof(task,inserted.id);
  },
@@ -866,7 +907,7 @@ const mutations = {
   await run('UPDATE engagement_tasks SET status=? WHERE id=?',latest?.status||'Assigned',proof.task);
  },
  async reviewEngagement(data){
-  const submission=await get(`SELECT s.id,s.task,s.status,s.created,s.evidence_hash,s.approved_month,s.awarded_paise,s.account_key,
+  const submission=await get(`SELECT s.assigned_comment,s.id,s.task,s.status,s.created,s.evidence_hash,s.approved_month,s.awarded_paise,s.account_key,
    t.member,t.deleted,COALESCE(t.pay_paise,c.pay_paise,250) AS pay_paise
    FROM engagement_submissions s JOIN engagement_tasks t ON t.id=s.task JOIN campaigns c ON c.id=t.campaign
    WHERE s.id=?`,Number(data.submission));
@@ -876,7 +917,9 @@ const mutations = {
   if(!['Approved','Changes requested','Rejected'].includes(data.status))fail('Choose a review decision.');
   if(data.status===submission.status)fail('Choose a different status.',409);
   if(submission.status==='Rejected'){
-   await checkUsernameSlot(await get('SELECT * FROM engagement_tasks WHERE id=?',submission.task),submission.account_key);
+   const task=await get('SELECT * FROM engagement_tasks WHERE id=?',submission.task);
+   await validateAssignedComment(task,submission.assigned_comment);
+   await checkUsernameSlot(task,submission.account_key);
    // A retry may already occupy the released member or shared account slot.
    const limits=await get("SELECT t.portal,t.submission_limit,t.comments_per_id,(SELECT COUNT(*) FROM engagement_submissions s WHERE s.task=t.id AND s.status<>'Rejected') AS used,(SELECT COUNT(*) FROM engagement_submissions s JOIN engagement_tasks o ON o.id=s.task WHERE o.campaign=t.campaign AND o.task_key=t.task_key AND o.portal=t.portal AND s.account_key=? AND s.status<>'Rejected') AS account_used FROM engagement_tasks t WHERE t.id=?",submission.account_key,submission.task);
    if(Number(limits.used)>=limits.submission_limit||(limits.portal==='Instagram'&&Number(limits.account_used)>=limits.comments_per_id))fail('This slot has already been used. Review the new submission instead.',409);
@@ -1471,6 +1514,19 @@ if(!readOnly && process.env.RUN_MIGRATIONS==='payroll'){
  });
  startup('Payroll table ready, existing counts and balances unchanged');
 }
+// Rolling release on existing hosted databases. Avoid historical backfills and
+// skip DDL locks entirely after the first successful upgrade.
+if(hosted && db.postgres && !readOnly && !migrate){
+ const columns=await all(`SELECT column_name FROM information_schema.columns
+  WHERE table_schema=current_schema() AND ((table_name='engagement_tasks' AND column_name='assigned_comments')
+  OR (table_name='engagement_submissions' AND column_name='assigned_comment'))`);
+ if(columns.length!==2)await db.transaction(async()=>{
+  await db.exec("SET LOCAL lock_timeout = '3s'");
+  await db.exec('ALTER TABLE engagement_tasks ADD COLUMN IF NOT EXISTS assigned_comments TEXT');
+  await db.exec('ALTER TABLE engagement_submissions ADD COLUMN IF NOT EXISTS assigned_comment TEXT');
+ });
+}
+if(!readOnly)await get('SELECT t.assigned_comments,s.assigned_comment FROM engagement_tasks t,engagement_submissions s LIMIT 0');
 await get('SELECT claim_id,paid_on,method,reference FROM salary_payments LIMIT 0');
 await get('SELECT users.firebase_uid,users.archived_at,oauth_sessions.absolute_expiry,campaigns.title,submissions.correction_until,engagement_submissions.correction_until FROM users,oauth_sessions,campaigns,submissions,engagement_submissions LIMIT 0');
 ready=true;
