@@ -42,7 +42,7 @@ let fixedFolders=false;
 // Encode directly from the verified source. Avoid a second lossy Cloudinary transform.
 export async function optimizedProof(bytes){
  const source=sharp(bytes,{limitInputPixels:16000000,failOn:'error'}).rotate()
-  .resize(3200,3200,{fit:'inside',withoutEnlargement:true});
+  .resize(6400,6400,{fit:'inside',withoutEnlargement:true});
  const encode=quality=>source.clone().webp({quality,effort:4,smartSubsample:true}).toBuffer();
  let output=await encode(92);
  if(output.length>500*1024)output=await encode(86);

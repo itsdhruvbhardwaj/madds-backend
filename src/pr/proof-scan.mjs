@@ -1,4 +1,5 @@
 import sharp from 'sharp';
+import {imageJob} from './proof-image.mjs';
 import { accountKey } from './comment-accounts.mjs';
 import { similarInstagramHandle } from './comment-text.mjs';
 
@@ -102,9 +103,12 @@ export async function scanProof({bytes,member,username,platform,expected,otherCo
  usage.set(member,record);
  active++;
  try{
-  const original=sharp(bytes,{limitInputPixels:16000000}).rotate()
-   .resize(3200,3200,{fit:'inside',withoutEnlargement:true});
-  const image=await original.webp({lossless:true,effort:2}).toBuffer();
+  const image=await imageJob(async()=>{
+   const original=sharp(bytes,{limitInputPixels:4200000}).rotate();
+   const lossless=await original.clone().webp({lossless:true,effort:2}).toBuffer();
+   if(lossless.length<=8*1024*1024)return lossless;
+   return original.webp({quality:96,smartSubsample:true,effort:3}).toBuffer();
+  });
   if(image.length>8*1024*1024)return stop('image_too_large');
   return await attempt(image);
  }catch{

@@ -41,14 +41,19 @@ async function body(req,allowScreenshot=false) {
  let size=0;
  for await (const chunk of req.iterator({ destroyOnReturn:false })) {
   size+=chunk.length;
-  if (size>(multipart?15*1024*1024+65536:3000000)) { req.resume(); fail(multipart?'Screenshot must be 15 MB or smaller.':'Request is too large.',413); }
+  if (size>(multipart?15*1024*1024+65536:3000000)) {
+   if(multipart)console.warn('[proof-image] multipart_size_limit');
+   req.resume();
+   fail(multipart?'Screenshot must be 15 MB or smaller.':'Request is too large.',413);
+  }
   chunks.push(chunk);
  }
  const data=Buffer.concat(chunks,size);
  if(multipart){
   let form;
   try{form=await new Response(data,{headers:{'Content-Type':contentType}}).formData();}
-  catch{fail('Invalid screenshot form.');}
+  catch{console.warn('[proof-image] malformed_upload');fail('Screenshot upload incomplete. Select the file and try again.');}
+  if(form.getAll('screenshotFile').length>1)fail('Upload only one screenshot per submission.');
   const screenshot=form.get('screenshotFile');
   if(!(screenshot instanceof File))fail('Choose a screenshot.');
   const result={screenshot};

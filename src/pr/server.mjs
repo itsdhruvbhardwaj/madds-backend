@@ -7,7 +7,7 @@ import { uploadProof,destroyProof,optimizedProof } from './proof-storage.mjs';
 import { createServer } from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
 import { financeSchema, projectFinance, recordTransaction, voidTransaction } from './finance.mjs';
-import sharp from 'sharp';
+import { imageJob,prepareImage } from './proof-image.mjs';
 import { scanEnabled, scanProof } from './proof-scan.mjs';
 import { accountKey, commentOptions, commentIdentity, commentLimit, checkLimitChange } from './comment-accounts.mjs';
 import { readProfile, saveProfile, memberTaskStats } from './member-profile.mjs';
@@ -24,18 +24,20 @@ function startup(stage){
  console.log('[startup] '+stage+' ('+(Date.now()-started)+'ms)');
 }
 // Bound simultaneous large multipart buffers and decoded images on small instances.
-let largeUploads=0;
+let largeUploads=0,proofRequests=0;
 const server=createServer((req,res)=>{
  if(ready){
   if(verificationOnly(req,res,'pr'))return;
-  if(req.headers['content-type']?.startsWith('multipart/form-data')&&
-   !(Number(req.headers['content-length'])<=3*1024*1024)){
-   if(largeUploads>=2){
+  if(req.method==='POST'&&(req.headers['content-type']?.startsWith('multipart/form-data')||/^\/api\/(submitEngagement|editEngagement)(?:\?|$)/.test(req.url))){
+   const large=!(Number(req.headers['content-length'])<=3*1024*1024);
+   if(proofRequests>=4||(large&&largeUploads>=2)){
     req.resume();
-    return json(res,429,{error:'Large screenshot uploads are busy. Please retry shortly.'});
+    console.warn('[proof-image] busy');
+    return json(res,429,{error:'Screenshot uploads are busy. Please retry shortly.'});
    }
-   largeUploads++;
-   return handleRequest(req,res).finally(()=>{largeUploads--;});
+   proofRequests++;
+   if(large)largeUploads++;
+   return handleRequest(req,res).finally(()=>{proofRequests--;if(large)largeUploads--;});
   }
   return handleRequest(req,res);
  }
@@ -296,32 +298,20 @@ async function engagementProof(task,data,identity,previous){
  if(!newImage&&previous)fail('Upload a screenshot showing your username and full comment so we can check this proof.',422);
  // Installed clients may still send a JSON data URL. New clients upload the original file.
  const file=newImage instanceof File;
- const match=file ? /^image\/(png|jpeg|webp)$/.exec(newImage.type)
-  : typeof newImage==='string'&&newImage.match(/^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/);
- if(!match)fail('Upload a PNG, JPG, or WebP screenshot.');
+ const match=!file&&typeof newImage==='string'&&newImage.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/);
+ if(!file&&!match)fail('Upload a PNG, JPG, or WebP screenshot.');
  const bytes=file?Buffer.from(await newImage.arrayBuffer()):Buffer.from(match[2],'base64');
- if(!bytes.length||bytes.length>15*1024*1024)fail('Screenshot must be 15 MB or smaller.');
- const signatures={png:bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])),jpeg:bytes[0]===255&&bytes[1]===216&&bytes[2]===255,webp:bytes.toString('ascii',0,4)==='RIFF'&&bytes.toString('ascii',8,12)==='WEBP'};
- if(!signatures[match[1]])fail('The uploaded file does not match its image type.');
  const imageHash=createHash('sha256').update(bytes).digest('hex');
  if(previous?.account_key&&previous.account_key!==identity.key&&imageHash===previous.image_hash)
   fail('Upload a different screenshot showing the new username.',422);
- // Validate the image without reading text or modifying the uploaded bytes.
- try{
-  const image=sharp(bytes,{limitInputPixels:16000000,failOn:'error'});
-  const meta=await image.metadata();
-  if(meta.format!==match[1]||meta.pages>1)throw new Error();
-  await image.resize(1,1).toBuffer();
- }catch{
-  fail('Upload a readable, single PNG, JPG or WebP screenshot.',422);
- }
+ const prepared=await imageJob(()=>prepareImage(bytes,file?newImage.type:'image/'+match[1]));
  // Scan once outside the transaction. Unverified screenshots remain submitted for admin review.
  const expected=task.assigned_comments?(previous?previous.assigned_comment:data.assignedComment):null;
  const otherComments=expected?(await all('SELECT assigned_comments FROM engagement_tasks WHERE campaign=? AND task_key=? AND deleted=0',task.campaign,task.task_key))
   .flatMap(row=>JSON.parse(row.assigned_comments||'[]')).filter(line=>line!==expected):[];
- const scan=task.portal==='Instagram'?await scanProof({bytes,member:task.member,username:identity.username,platform:task.portal,expected,otherComments}):null;
+ const scan=task.portal==='Instagram'?await scanProof({bytes:prepared,member:task.member,username:identity.username,platform:task.portal,expected,otherComments}):null;
  if(scan?.status==='comment_missing')fail('Assigned comment not found. Upload a screenshot showing the full posted comment for this slot.',422);
- const asset=await uploadProof(task.campaign,await optimizedProof(bytes));
+ const asset=await uploadProof(task.campaign,await imageJob(()=>optimizedProof(prepared)));
  data.createdAssets.push(asset.id);
  return {format:mode,evidence:asset.url,evidenceHash:imageHash,imageHash,cloudId:asset.id,link,comment:scan?.comment??null,review:null,scan:scan?.status??null};
 }
