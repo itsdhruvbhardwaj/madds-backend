@@ -1,7 +1,7 @@
 import ExcelJS from 'exceljs';
 import { formatReportDate, reportMonth } from './report-dates.mjs';
 
-export async function memberWorkbook({member, project, links, posts, today, origin}) {
+function reportBook() {
  const book = new ExcelJS.Workbook();
  book.creator = 'Madds Socials';
  const sheet = (name, columns) => {
@@ -14,6 +14,11 @@ export async function memberWorkbook({member, project, links, posts, today, orig
   ws.autoFilter = {from: 'A1', to: ws.getCell(1, columns.length).address};
   return ws;
  };
+ return {book,sheet};
+}
+
+export async function memberWorkbook({member, project, links, posts, today, origin}) {
+ const {book,sheet}=reportBook();
  const url = value => value ? {text: value, hyperlink: value} : '';
  const summary = sheet('Summary', [['Metric', 32], ['Value', 60]]);
  summary.addRows([
@@ -49,4 +54,38 @@ export async function memberWorkbook({member, project, links, posts, today, orig
   record.getCell(18).numFmt = '#,##0.00';
  }
  return book.xlsx.writeBuffer();
+}
+
+export async function approvalWorkbook(name,months,draft){
+ const {book,sheet}=reportBook();
+ const summary=sheet('Summary',[['Madds Socials',32],['Salary approvals',38],['Earnings (INR)',21]]);
+ summary.addRow(['Member',name]);
+ summary.addRow(['Statement',draft||'Paid']);
+ summary.addRow(['Payroll month','Approved submissions','Amount (INR)']).font={bold:true};
+ const amount='#,##0.00';
+ let count=0,paise=0;
+ for(const {month,rows,total} of months){
+  const ws=sheet(month,[['Project',32],['Task',38],['Platform',18],['Username',26],['Submitted (IST)',24],['Status',16],['Earned (INR)',18]]);
+  for(const row of rows){
+   const entry=ws.addRow([row.project,row.title,row.portal,row.username||'',row.created,'Approved',Number(row.paise)/100]);
+   formatReportDate(entry.getCell(5),330);
+   entry.getCell(7).numFmt=amount;
+  }
+  const last=ws.rowCount;
+  ws.autoFilter='A1:G'+last;
+  const footer=ws.addRow(['Month total',null,null,null,null,{formula:'COUNTA(F2:F'+last+')',result:rows.length},{formula:'ROUND(SUM(G2:G'+last+'),2)',result:total/100}]);
+  footer.font={bold:true};
+  footer.getCell(7).numFmt=amount;
+  const ref="'"+month+"'!";
+  summary.addRow([month,{formula:ref+'F'+footer.number,result:rows.length},{formula:ref+'G'+footer.number,result:total/100}]).getCell(3).numFmt=amount;
+  count+=rows.length;
+  paise+=total;
+ }
+ const end=summary.rowCount;
+ const result=summary.addRow(['Statement total',{formula:'SUM(B5:B'+end+')',result:count},{formula:'ROUND(SUM(C5:C'+end+'),2)',result:paise/100}]);
+ result.font={bold:true};
+ result.getCell(3).numFmt=amount;
+ summary.autoFilter=undefined;
+ summary.addRow(['Source','Approved work by payroll credit month']);
+ return Buffer.from(await book.xlsx.writeBuffer()).toString('base64');
 }

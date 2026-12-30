@@ -9,7 +9,35 @@ export const reportSchema='CREATE TABLE IF NOT EXISTS salary_reports('+
  'pdf TEXT NOT NULL, note TEXT NOT NULL, recipient TEXT NOT NULL,'+
  'delivery TEXT NOT NULL, attempt TEXT NOT NULL, updated TEXT NOT NULL)';
 
-async function send(to,subject,text,pdf,key){
+// Only select fields intended for the member. Never include internal review data.
+async function approvals(db,periods,draft){
+ const {member,name}=periods[0];
+ const months=[];
+ for(const period of periods){
+  const {month}=period;
+  if(period.member!==member||!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))fail('Invalid claim period.',409);
+  const rows=await db.all(`
+   SELECT c.title AS project,t.title,t.portal,NULL AS username,s.created,250 AS paise,s.id AS proof_id
+   FROM submissions s JOIN tasks t ON t.id=s.task JOIN campaigns c ON c.id=t.campaign
+   WHERE t.member=? AND s.approved_month=? AND s.status='Approved'
+   UNION ALL
+   SELECT c.title,t.title,t.portal,s.username,s.created,COALESCE(s.awarded_paise,250),s.id
+   FROM engagement_submissions s JOIN engagement_tasks t ON t.id=s.task JOIN campaigns c ON c.id=t.campaign
+   WHERE t.member=? AND s.approved_month=? AND s.status='Approved'
+   ORDER BY created,proof_id`,member,month,member,month);
+  const total=rows.reduce((sum,r)=>sum+Number(r.paise),0);
+  if(!rows.length||rows.length!==Number(period.approved)||!Number.isSafeInteger(total)||total!==Number(period.paise)){
+   fail('Approval count or amount does not match the salary statement for '+month+'. Email not sent. Check payroll records.',409);
+  }
+  months.push({month,rows,total});
+ }
+ const {approvalWorkbook}=await import('./member-report.mjs');
+ return approvalWorkbook(name,months,draft);
+}
+
+async function send(to,subject,text,pdf,key,xlsx){
+ const attachments=[{filename:'Madds-Salary.pdf',content:pdf}];
+ if(xlsx)attachments.push({filename:'Madds-Approvals.xlsx',content:xlsx});
  const sender=configuration();
  if(!sender.ready)return 'failed';
  try{
@@ -17,7 +45,7 @@ async function send(to,subject,text,pdf,key){
    method:'POST',signal:AbortSignal.timeout(15000),
    headers:{Authorization:'Bearer '+process.env.RESEND_API_KEY.trim(),'Content-Type':'application/json','Idempotency-Key':'payroll/'+key},
    body:JSON.stringify({from:sender.name+' <'+sender.email+'>',to:[to],reply_to:sender.defaultReplyTo,subject,text,
-    attachments:[{filename:'Madds-Salary.pdf',content:pdf}]})
+    attachments})
   });
   if(res.ok&&(await res.json()).id)return 'accepted';
   if(res.status>=400&&res.status<500&&![408,409].includes(res.status))return 'failed';
@@ -28,8 +56,8 @@ async function send(to,subject,text,pdf,key){
 export async function salaryReport(db,user,data,today){
  const {mode,receipt}=data;
  const admin=user.role==='admin';
- const preview=['preview','test'].includes(mode);
- if(!['preview','test','download','save','send','resend'].includes(mode))fail('Unknown report action.');
+ const preview=['preview','test','previewExcel'].includes(mode);
+ if(!['preview','test','previewExcel','download','save','send','resend'].includes(mode))fail('Unknown report action.');
  if((preview&&!user.owner)||(!admin&&mode!=='download'))fail('Access denied.',403);
  if(mode==='download'&&(receipt||data.note))fail('Downloads cannot modify statements.');
  let periods,payment,stored,id;
@@ -38,7 +66,7 @@ export async function salaryReport(db,user,data,today){
  }else{
   id=field(data.id,'Claim',100);
   periods=await db.all('SELECT u.name,u.email,c.member,m.month,m.approved,m.paise,p.paid_on,p.method,p.reference '+
-   'FROM salary_claims c JOIN users u ON u.id=c.member JOIN salary_claim_months m ON c.claim_id=m.claim_id '+
+   'FROM salary_claims c JOIN users u ON u.id=c.member JOIN salary_claim_months m ON c.claim_id=m.claim_id AND m.member=c.member '+
    "LEFT JOIN salary_payments p ON p.claim_id=c.claim_id WHERE c.claim_id=? AND c.status='Paid'"+
    (admin?'':' AND c.member=?')+' ORDER BY m.month',id,...(admin?[]:[user.id]));
   payment=periods[0];
@@ -50,6 +78,9 @@ export async function salaryReport(db,user,data,today){
  if(stored&&(mode==='save'||receipt||data.note))fail('Statement already saved. Refresh payroll.',409);
  const note=stored?.note??(data.note?field(data.note,'Message',500):'');
  const draft=preview?(data.month>lastClosed(today)?'DRAFT - Month in progress':'DRAFT - Test only'):'';
+ const includeExcel=mode==='previewExcel'||(['send','resend','test'].includes(mode)&&data.attachExcel!==false);
+ const xlsx=includeExcel?await approvals(db,periods,draft):null;
+ if(mode==='previewExcel')return {xlsx};
  const pdf=stored?.pdf??await statement({name,periods,projects:await projectEarnings(db,member),payment,draft,receipt});
  if(['preview','download'].includes(mode))return {pdf};
  const write=(...args)=>db.transaction(()=>db.run(...args));
@@ -74,8 +105,8 @@ export async function salaryReport(db,user,data,today){
  const text=[preview?'TEST ONLY - No payment was made by this preview.':'','Hi '+name+',',
   (preview?'Simulated payment':'Recorded salary payment')+' for '+months+' — '+amount+'.',
   payment?.paid_on?[payment.paid_on,payment.method,payment.reference].join(' | '):'',note,
-  'Your detailed statement is attached.','Team Madds Socials'].filter(Boolean).join('\n\n');
- const delivery=await send(preview?user.email:email,subject,text,pdf,attempt);
+  xlsx?'Your statement and monthly approval breakdown are attached.':'Your detailed statement is attached.','Team Madds Socials'].filter(Boolean).join('\n\n');
+ const delivery=await send(preview?user.email:email,subject,text,pdf,attempt,xlsx);
  if(!preview)await write('UPDATE salary_reports SET delivery=?,updated=? WHERE claim_id=? AND attempt=?',delivery,new Date().toISOString(),id,attempt);
  return {delivery};
 }

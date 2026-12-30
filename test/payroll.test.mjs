@@ -137,6 +137,19 @@ test('owner simulation, receipt, private delivery and duplicate protection',asyn
   run:(sql,...a)=>db.prepare(sql).run(...a),transaction:fn=>fn()};
  const month=today.slice(0,7);
  db.prepare('INSERT INTO salary_months VALUES(2,?,2,500)').run(month);
+ db.exec(`INSERT INTO tasks(id,campaign,member,portal,title,due) VALUES
+ (1,10,2,'Medium','Article','2024-01-31'),(2,10,3,'Medium','Private article','2024-01-31');
+ INSERT INTO engagement_tasks(id,campaign,member,task_key,title,portal,target_url,due) VALUES
+ (1,10,2,'post','Promotion','Instagram','https://instagram.com/p/test','2024-01-31'),
+ (2,10,3,'post','Other member','Instagram','https://instagram.com/p/test','2024-01-31');`);
+ for(const period of [month,'2024-01']){
+  for(const member of [1,2]){
+   const key=period+member;
+   db.prepare("INSERT INTO submissions(task,link,canonical,summary,status,approved_month) VALUES(?,?,?,'','Approved',?)").run(member,key,key,period);
+   db.prepare("INSERT INTO engagement_submissions(task,format,evidence,evidence_hash,username,status,approved_month,awarded_paise) VALUES(?,'screenshot','private',?,?,'Approved',?,250)").run(member,key,'handle'+key,period);
+  }
+ }
+ db.prepare("INSERT INTO submissions(task,link,canonical,summary,status,approved_month) VALUES(1,'reject','reject','','Rejected',?)").run(month);
  const owner={role:'admin',owner:true,email:'owner@example.com'};
  const test={mode:'test',member:2,month,to:'ignored@example.com',receipt:'data:image/png;base64,'+readFileSync(new URL('../src/pr/report-logo.png',import.meta.url)).toString('base64')};
  await assert.rejects(salaryReport(adapter,{...owner,owner:false},test,today));
@@ -144,14 +157,45 @@ test('owner simulation, receipt, private delivery and duplicate protection',asyn
  assert.deepEqual(calls[0].to,[owner.email]);
  assert.match(calls[0].subject,/TEST/);
  assert.match(calls[0].text,/5\.00/);
+ async function verifyWorkbook(call,period){
+  const files=call.attachments;
+  assert.equal(files.length,2);
+  assert.match(files[1].filename,/xlsx$/);
+  const book=new ExcelJS.Workbook();
+  await book.xlsx.load(Buffer.from(files[1].content,'base64'));
+  assert.deepEqual(book.worksheets.map(ws=>ws.name),['Summary',period]);
+  const ws=book.getWorksheet(period);
+  assert.equal(ws.rowCount,4);
+  assert.deepEqual([ws.getCell('B2').value,ws.getCell('B3').value].sort(),['Article','Promotion']);
+  assert.ok([ws.getCell('D2').value,ws.getCell('D3').value].includes('handle'+period+'1'));
+  assert.equal(ws.getCell('G4').result,5);
+  assert.equal(book.getWorksheet('Summary').getCell('C6').result,5);
+ }
+ await verifyWorkbook(calls[0],month);
  assert.equal(db.prepare('SELECT count(*) n FROM salary_reports').get().n,0);
  db.exec("INSERT INTO salary_claims(claim_id,member,claimed_on,status,bank,holder,account_number,ifsc,branch) VALUES('demo',2,'2024-02-04','In progress','b','h','12345','f','a');INSERT INTO salary_claim_months(member,month,claim_id,approved,paise) VALUES(2,'2024-01','demo',2,500)");
  const data={mode:'send',id:'demo',to:owner.email};
  await assert.rejects(salaryReport(adapter,owner,data,today));
  db.exec("UPDATE salary_claims SET status='Paid'");
+ db.exec("UPDATE salary_claim_months SET paise=501 WHERE claim_id='demo'");
+ await assert.rejects(salaryReport(adapter,owner,data,today),/does not match/);
+ db.exec("UPDATE salary_claim_months SET paise=500,approved=3 WHERE claim_id='demo'");
+ await assert.rejects(salaryReport(adapter,owner,data,today),/does not match/);
+ db.exec("UPDATE salary_claim_months SET approved=2 WHERE claim_id='demo'");
  const results=await Promise.allSettled([1,2].map(()=>salaryReport(adapter,owner,data,today)));
  assert.equal(results.filter(r=>r.status==='fulfilled').length,1);
  assert.equal(calls.length,2);
  assert.deepEqual(calls[1].to,['riya@example.com']);
+ await verifyWorkbook(calls[1],'2024-01');
+ await salaryReport(adapter,owner,{...test,attachExcel:false},today);
+ assert.equal(calls[2].attachments.length,1);
+ await assert.rejects(salaryReport(adapter,{role:'team',id:2},{...test,mode:'previewExcel'},today),/Access denied/);
+ db.prepare('UPDATE engagement_submissions SET awarded_paise=375 WHERE approved_month=? AND task=1').run(month);
+ db.prepare('UPDATE salary_months SET paise=625 WHERE member=2 AND month=?').run(month);
+ const preview=await salaryReport(adapter,owner,{...test,mode:'previewExcel'},today);
+ const workbook=new ExcelJS.Workbook();
+ await workbook.xlsx.load(Buffer.from(preview.xlsx,'base64'));
+ assert.equal(workbook.getWorksheet('Summary').getCell('C6').result,6.25);
+ assert.equal(calls.length,3);
  assert.equal(calls[1].attachments[0].content,db.prepare('SELECT pdf FROM salary_reports').get().pdf);
 });
