@@ -90,3 +90,32 @@ test('provider failures stop after one request and logs omit private proof data'
   assert.doesNotMatch(JSON.stringify(logs),/private_user|secret comment|base64|Bearer/);
  }
 });
+
+test('assigned text is matched within one posted row independently of username',()=>{
+ const row={author:'other',clear:true,text:'Kal   milte\nhain! 😂'};
+ const check=(rows,readable=true)=>matchComment(rows,'mine','Instagram','Kal milte hain 😂',readable).status;
+ assert.equal(check([row]),'comment_unverified');
+ assert.equal(check([{...row,clear:false,author:''}]),'comment_unverified');
+ assert.equal(check([row,{...row,author:'MINE'}]),'comment_matched');
+ assert.equal(check([{...row,text:'Kal milte hain 😄'}]),'uncertain');
+ assert.equal(check([{...row,text:'Kal mi1te hain 😂'}]),'uncertain');
+ assert.equal(check([{...row,text:'unrelated'}]),'comment_missing');
+ assert.equal(check([{...row,text:'unrelated',clear:false}]),'uncertain');
+ assert.equal(check([],false),'uncertain');
+ assert.equal(check([]),'comment_missing');
+ assert.equal(check([null]),'unavailable');
+});
+
+test('another slot cannot pass as a punctuation variant, and assignments stay out of the model request',async()=>{
+ const bytes=await sharp({create:{width:60,height:60,channels:3,background:'white'}}).png().toBuffer();
+ const input={bytes,member:101,username:'user',platform:'Instagram',expected:'Awesome!',otherComments:['Awesome?']};
+ let calls=0;
+ const result=await scanProof(input,async(url,options)=>{
+  calls++;
+  assert.ok(!options.body.includes('Awesome'));
+  const comments=[{text:'Awesome?',author:'user',clear:true}];
+  return Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify({comments,readable:true})}}]});
+ },()=>{});
+ assert.equal(calls,1);
+ assert.equal(result.status,'comment_missing');
+});

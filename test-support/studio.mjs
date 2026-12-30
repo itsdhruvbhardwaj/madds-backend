@@ -36,7 +36,7 @@ export async function studio({initialSql,scan=false,clientAuth=false,loadTest=fa
   }
   if(url==='https://openrouter.ai/api/v1/chat/completions'&&process.env.OPENROUTER_API_KEY==='test'){
    const comments=['jaipalsingh_007','Demo','Other','first','second','busy','riya.office'].map(author=>({author,text:'Amazing',clear:true}));
-   return Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify({comments})}}]});
+   return Response.json({choices:[{finish_reason:'stop',message:{content:JSON.stringify({comments,readable:true})}}]});
   }
   if(!url.startsWith('https://api.cloudinary.com/v1_1/mock/'))throw new Error('Unexpected external request');
   const id=body.get('public_id');

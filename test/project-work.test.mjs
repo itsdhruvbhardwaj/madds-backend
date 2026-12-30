@@ -927,3 +927,22 @@ test('Instagram comment assignments are private, unique and bound to proof throu
  assert.equal(updated.engagementSubmissions.find(r=>r.id===retry.proof.id).status,'Approved');
  assert.deepEqual(JSON.parse(updated.engagementTasks.find(r=>r.id===rows[0].id).assigned_comments),['New','Second']);
 });
+
+test('assigned Instagram proof checks the slot before saving and cannot substitute text during edits',async t=>{
+ const {call,db}=await setup(t,{scan:true});
+ const username='unclear_name';
+ await call(2,'saveProfile',{mobile:'',accounts:[{platform:'Instagram',username}]});
+ const lines=['Amazing!','Completely different'];
+ const {taskKey}=await call(1,'engagementTask',{...timedTask,members:[2],submissionLimit:2,commentsPerId:2,commentPlan:[{member:2,lines}]});
+ const task=db.prepare('SELECT id FROM engagement_tasks WHERE task_key=?').get(taskKey).id;
+ const data={task,username,screenshot:await screenshot(username)};
+ await call(2,'submitEngagement',{...data,assignedComment:lines[1]},422);
+ assert.equal((await call(2,'state')).engagementSubmissions.length,0);
+ const {proof}=await call(2,'submitEngagement',{...data,assignedComment:lines[0]});
+ assert.equal(proof.ai_scan,'comment_unverified');
+ assert.equal(proof.status,'Submitted');
+ const changed=await call(2,'editEngagement',{submission:proof.id,username,assignedComment:lines[1],screenshot:await screenshot(username,'new')});
+ assert.equal(changed.proof.assigned_comment,lines[0]);
+ assert.equal(changed.proof.ai_scan,'comment_unverified');
+ assert.equal((await call(1,'finance?project=10')).earned,0);
+});

@@ -316,7 +316,11 @@ async function engagementProof(task,data,identity,previous){
   fail('Upload a readable, single PNG, JPG or WebP screenshot.',422);
  }
  // Scan once outside the transaction. Unverified screenshots remain submitted for admin review.
- const scan=task.portal==='Instagram'?await scanProof({bytes,member:task.member,username:identity.username,platform:task.portal}):null;
+ const expected=task.assigned_comments?(previous?previous.assigned_comment:data.assignedComment):null;
+ const otherComments=expected?(await all('SELECT assigned_comments FROM engagement_tasks WHERE campaign=? AND task_key=? AND deleted=0',task.campaign,task.task_key))
+  .flatMap(row=>JSON.parse(row.assigned_comments||'[]')).filter(line=>line!==expected):[];
+ const scan=task.portal==='Instagram'?await scanProof({bytes,member:task.member,username:identity.username,platform:task.portal,expected,otherComments}):null;
+ if(scan?.status==='comment_missing')fail('Assigned comment not found. Upload a screenshot showing the full posted comment for this slot.',422);
  const asset=await uploadProof(task.campaign,await optimizedProof(bytes));
  data.createdAssets.push(asset.id);
  return {format:mode,evidence:asset.url,evidenceHash:imageHash,imageHash,cloudId:asset.id,link,comment:scan?.comment??null,review:null,scan:scan?.status??null};
@@ -695,7 +699,7 @@ async function checkComment(data,user,editing){
  if(uploadTask&&(identity.key!==data.preparedProof.accountKey||prior?.status!==data.preparedProof.previousStatus||prior?.evidence_hash!==data.preparedProof.previousHash)){
   fail('The account or proof changed during upload. Refresh and check your submission.',409);
  }
- if(uploadTask&&(task.task_key!==uploadTask.task_key||task.portal!==uploadTask.portal||task.target_url!==uploadTask.target_url||proofMode(task)!==proofMode(uploadTask))){
+ if(uploadTask&&(task.task_key!==uploadTask.task_key||task.assigned_comments!==uploadTask.assigned_comments||task.portal!==uploadTask.portal||task.target_url!==uploadTask.target_url||proofMode(task)!==proofMode(uploadTask))){
   fail('The task changed during upload. Refresh and check the post before submitting.',409);
  }
  if(!editing)await validateAssignedComment(task,data.assignedComment);
