@@ -10,7 +10,7 @@ const routes={
  Submissions:['review','reviewEngagement','engagement-evidence','member-report'],
  Team:['members','memberAccess','deleteMember','restoreMember','archiveMember','teamGroup','deleteTeamGroup','profile'],
  Notifications:['notifications'],Email:['team-mail'],
- Salary:['archivedClaim','salaryReminder','markSalaryPaid','salary-sheet'],
+ Salary:['archivedClaim','salaryReminder','markSalaryPaid','salary-sheet','salary-report'],
  Finance:['finance','recordTransaction','voidTransaction']
 };
 export const tabs=['Overview','Projects','Tasks','Submissions','Member progress','Urgent tasks','Team','Social Accounts','Notifications','Email','Salary','Finance'];

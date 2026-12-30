@@ -1,3 +1,5 @@
+import {salaryReport} from '../src/pr/salary-reports.mjs';
+import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import ExcelJS from 'exceljs';
@@ -65,6 +67,18 @@ test('archived assistance, saved accounts, partial failures, exports and history
  assert.equal(paid.reference,'UTR-2');
  assert.equal(paid.paidOn,today);
  assert.equal(paid.amount,5);
+ const draft={mode:'preview',member:2,month:'2024-02'};
+ await call(2,'salary-report',draft,403);
+ assert.ok((await call(1,'salary-report',draft)).pdf.startsWith('JVBER'));
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM salary_reports').get().n,0);
+ await call(2,'salary-report',{id:payments.find(p=>p.id!==paid.id).id,mode:'download'},404);
+ await call(2,'salary-report',{id:paid.id,mode:'send'},403);
+ await call(1,'salary-report',{id:paid.id,mode:'save',receipt:'garbage'},400);
+ await call(1,'salary-report',{id:paid.id,mode:'save',note:'Thank you'});
+ await call(1,'salary-report',{id:paid.id,mode:'save'},409);
+ const saved=await call(2,'salary-report',{id:paid.id,mode:'download'});
+ assert.ok(saved.pdf.startsWith('JVBER'));
+ assert.equal(saved.pdf,db.prepare('SELECT pdf FROM salary_reports').get().pdf);
  assert.equal(db.prepare("SELECT COUNT(*) n FROM pr_notifications WHERE kind='salary' AND member=2").get().n,4);
  assert.equal(db.prepare("SELECT COUNT(*) n FROM salary_claims WHERE status='Paid'").get().n,2);
  assert.equal(db.prepare("SELECT SUM(paise) total FROM salary_months").get().total,1075);
@@ -106,4 +120,38 @@ test('late approval does not alter paid history and reconciles to member project
  assert.equal(finance.owed,250);
  assert.equal(finance.paid,0);
  assert.equal(db.prepare('SELECT COUNT(*) n FROM salary_payments').get().n,0);
+});
+
+test('owner simulation, receipt, private delivery and duplicate protection',async t=>{
+ const {db,close,today}=await studio();
+ t.after(close);
+ const calls=[];
+ const previous=process.env.RESEND_API_KEY;
+ process.env.RESEND_API_KEY='mock-only';
+ t.after(()=>{if(previous===undefined)delete process.env.RESEND_API_KEY;else process.env.RESEND_API_KEY=previous;});
+ t.mock.method(globalThis,'fetch',async(url,{body})=>{
+  calls.push(JSON.parse(body));
+  return Response.json({id:'mock'});
+ });
+ const adapter={get:(sql,...a)=>db.prepare(sql).get(...a),all:(sql,...a)=>db.prepare(sql).all(...a),
+  run:(sql,...a)=>db.prepare(sql).run(...a),transaction:fn=>fn()};
+ const month=today.slice(0,7);
+ db.prepare('INSERT INTO salary_months VALUES(2,?,2,500)').run(month);
+ const owner={role:'admin',owner:true,email:'owner@example.com'};
+ const test={mode:'test',member:2,month,to:'ignored@example.com',receipt:'data:image/png;base64,'+readFileSync(new URL('../src/pr/report-logo.png',import.meta.url)).toString('base64')};
+ await assert.rejects(salaryReport(adapter,{...owner,owner:false},test,today));
+ assert.equal((await salaryReport(adapter,owner,test,today)).delivery,'accepted');
+ assert.deepEqual(calls[0].to,[owner.email]);
+ assert.match(calls[0].subject,/TEST/);
+ assert.match(calls[0].text,/5\.00/);
+ assert.equal(db.prepare('SELECT count(*) n FROM salary_reports').get().n,0);
+ db.exec("INSERT INTO salary_claims(claim_id,member,claimed_on,status,bank,holder,account_number,ifsc,branch) VALUES('demo',2,'2024-02-04','In progress','b','h','12345','f','a');INSERT INTO salary_claim_months(member,month,claim_id,approved,paise) VALUES(2,'2024-01','demo',2,500)");
+ const data={mode:'send',id:'demo',to:owner.email};
+ await assert.rejects(salaryReport(adapter,owner,data,today));
+ db.exec("UPDATE salary_claims SET status='Paid'");
+ const results=await Promise.allSettled([1,2].map(()=>salaryReport(adapter,owner,data,today)));
+ assert.equal(results.filter(r=>r.status==='fulfilled').length,1);
+ assert.equal(calls.length,2);
+ assert.deepEqual(calls[1].to,['riya@example.com']);
+ assert.equal(calls[1].attachments[0].content,db.prepare('SELECT pdf FROM salary_reports').get().pdf);
 });

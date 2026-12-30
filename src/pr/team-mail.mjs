@@ -16,7 +16,7 @@ function reject(message, status = 400) {
  throw Object.assign(new Error(message), { status });
 }
 
-function configuration() {
+export function configuration() {
  const name = process.env.RESEND_FROM_NAME?.trim() || 'Madds Socials';
  const email = process.env.RESEND_FROM_EMAIL?.trim() || 'team@maddsofficial.com';
  const ready = Boolean(process.env.RESEND_API_KEY?.trim()) && address.test(email) && !/[\r\n<>]/.test(name);

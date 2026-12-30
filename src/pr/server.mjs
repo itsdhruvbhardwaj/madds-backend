@@ -1,3 +1,4 @@
+import {reportSchema,salaryReport} from './salary-reports.mjs';
 import {accessSchema,accessControl,permitted,restrictState} from './admin-access.mjs';
 import {paymentSchema,workMonth,lastClosed,payrollRows,projectEarnings,recordPayments,remind} from './payroll.mjs';
 import {fail,field,emailField,googleIdentity,body,json,firebase,configured} from '../shared/http.mjs';
@@ -181,7 +182,7 @@ await db.transaction(async()=>{
 const dayMs = 86400000;
 // Provision only the two independent access tables on writable deployments.
 // Existing workspaces do not need to rerun the legacy data migrations.
-if(!readOnly)await db.transaction(()=>db.exec(accessSchema));
+if(!readOnly)await db.transaction(()=>db.exec(accessSchema+reportSchema));
 const notices=readOnly?null:await db.transaction(()=>notifications(db,origin.startsWith('https:')?origin:'https://socials.maddsofficial.com'));
 const sessionIdle=7*dayMs, sessionLifetime=30*dayMs;
 const indiaOffset = 330*60000;
@@ -470,10 +471,10 @@ function payRate(value){
 }
 const salaryBanks=['State Bank of India','HDFC Bank','ICICI Bank','Axis Bank','Punjab National Bank','Bank of Baroda','Canara Bank','Union Bank of India','Bank of India','Indian Bank','Kotak Mahindra Bank','IDFC FIRST Bank','Other'];
 async function listClaims(member){
- const rows=await all('SELECT p.paid_on,p.method,p.reference,c.claim_id,c.member,u.name,c.claimed_on,c.status,m.month,m.approved,m.paise FROM salary_claims c JOIN users u ON u.id=c.member JOIN salary_claim_months m ON m.claim_id=c.claim_id LEFT JOIN salary_payments p ON p.claim_id=c.claim_id '+(member==null?'':'WHERE c.member=? ')+'ORDER BY c.claimed_on DESC,c.claim_id,m.month',...(member==null?[]:[member]));
+ const rows=await all('SELECT r.delivery,r.attempt,r.updated,p.paid_on,p.method,p.reference,c.claim_id,c.member,u.name,c.claimed_on,c.status,m.month,m.approved,m.paise FROM salary_claims c JOIN users u ON u.id=c.member JOIN salary_claim_months m ON m.claim_id=c.claim_id LEFT JOIN salary_payments p ON p.claim_id=c.claim_id LEFT JOIN salary_reports r ON r.claim_id=c.claim_id '+(member==null?'':'WHERE c.member=? ')+'ORDER BY c.claimed_on DESC,c.claim_id,m.month',...(member==null?[]:[member]));
  const claims=new Map();
  for(const row of rows){
-  if(!claims.has(row.claim_id))claims.set(row.claim_id,{id:row.claim_id,member:row.member,paidOn:row.paid_on,method:row.method,reference:row.reference,name:row.name,date:row.claimed_on,status:row.status,months:[],approved:0,amount:0});
+  if(!claims.has(row.claim_id))claims.set(row.claim_id,{report:member==null&&row.delivery?{delivery:row.delivery,attempt:row.attempt,updated:row.updated}:undefined,id:row.claim_id,member:row.member,paidOn:row.paid_on,method:row.method,reference:row.reference,name:row.name,date:row.claimed_on,status:row.status,months:[],approved:0,amount:0});
   const claim=claims.get(row.claim_id);
   claim.months.push(row.month);
   claim.approved+=Number(row.approved);
@@ -1250,6 +1251,17 @@ const handleRequest = (async (req,res) => {
    if(grant&&!grant.includes('Social Accounts'))profile.accounts=[];
    if(admin)profile.taskStats=await memberTaskStats(db,profile.id,indiaDay());
    return json(res,200,profile);
+  }
+  if(path==='/api/salary-report'&&req.method==='POST'){
+   const data=await body(req);
+   const current=await findSessionUser();
+   if(!current)fail('Sign in again.',401);
+   if(admin)permitted(await acl.access(current),'salary-report');
+   current.owner=acl.isOwner(current);
+   const result=await salaryReport(db,current,data,indiaDay());
+   if(admin&&['save','send','resend'].includes(data.mode))await acl.audit(current,'salary-report.'+data.mode,{member:data.id});
+   res.setHeader('Cache-Control','private, no-store');
+   return json(res,200,result);
   }
   if(path==='/api/team-mail'){
    if(!admin)fail('Admin access required.',403);

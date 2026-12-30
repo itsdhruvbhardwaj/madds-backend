@@ -12,9 +12,11 @@
     "test:isolation": "node --test integration/isolation.mjs"
   },
   "dependencies": {
+    "@expo-google-fonts/noto-sans": "^0.4.2",
     "@tesseract.js-data/eng": "1.0.0",
     "@tesseract.js-data/hin": "1.0.0",
     "exceljs": "^4.4.0",
+    "pdfkit": "^0.21.0",
     "pg": "^8.23.1",
     "sharp": "0.34.5",
     "tesseract.js": "7.0.0",
