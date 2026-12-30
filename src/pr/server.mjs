@@ -1361,7 +1361,7 @@ const handleRequest = (async (req,res) => {
     }
    }
    return json(res,200,restrictState({
-    version:(await get('SELECT version FROM workspace_revision WHERE slot=1')).version,user, portals:selectablePortals,
+    version:(await get('SELECT version FROM workspace_revision WHERE slot=1')).version,user, salaryReports:true, portals:selectablePortals,
     notificationUnread:admin?undefined:await notices.unread(user.id),
     claims:grant&&!grant.includes('Salary')?[]:await listClaims(admin?null:user.id),salaryBanks,closedThrough:lastClosed(today),
     payroll:admin&&(!grant||grant.includes('Salary'))?await payrollRows(db):undefined,
