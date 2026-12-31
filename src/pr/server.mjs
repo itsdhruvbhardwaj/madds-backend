@@ -1,6 +1,6 @@
 import {reportSchema,salaryReport} from './salary-reports.mjs';
 import {accessSchema,accessControl,permitted,restrictState} from './admin-access.mjs';
-import {paymentSchema,workMonth,lastClosed,payrollRows,projectEarnings,recordPayments,remind} from './payroll.mjs';
+import {paymentSchema,workMonth,lastClosed,payrollRows,projectEarnings,recordPayments,remind,claimsPaused} from './payroll.mjs';
 import {fail,field,emailField,googleIdentity,body,json,firebase,configured} from '../shared/http.mjs';
 import {openDatabase} from '../shared/database.mjs';
 import {allowedOrigin} from '../shared/origin.mjs';
@@ -745,10 +745,17 @@ const mutations = {
  recordTransaction(data,user){return recordTransaction(db,user,data,indiaDay());},
  voidTransaction(data,user){return voidTransaction(db,user,data,indiaDay());},
  saveProfile(data,user){return saveProfile(db,user,data);},
+ async setSalaryClaims(data,user){
+  if(!acl.isOwner(user))fail('Owner access required.',403);
+  if(!['on','off'].includes(data.mode))fail('Choose On or Off.');
+  if(data.mode==='off')await run("INSERT INTO studio_settings(name) VALUES('salary_claims_paused') ON CONFLICT DO NOTHING");
+  else await run("DELETE FROM studio_settings WHERE name='salary_claims_paused'");
+ },
  async claimSalary(data,user){
+  if(await claimsPaused(db))fail('Salary claims are paused. Please try again later.',409);
   const month=data.month;
   if(typeof month!=='string'||!/^\d{4}-(0[1-9]|1[0-2])$/.test(month))fail('Choose a valid salary month.');
-  if(month>lastClosed(indiaDay()))fail('Claims open on the 4th of the following month (IST).',409);
+  if(month>lastClosed(indiaDay()))fail('Claims open on the 2nd of the following month (IST).',409);
   if(await get('SELECT claim_id FROM salary_claim_months WHERE member=? AND month=?',user.id,month))fail('This month has already been claimed.',409);
   const row=await get('SELECT approved,paise FROM salary_months WHERE member=? AND month=?',user.id,month);
   if(!row||Number(row.approved)<1||!Number.isSafeInteger(Number(row.paise))||Number(row.paise)<=0)fail('This month has no approved submissions to claim.',409);
@@ -1393,7 +1400,7 @@ const handleRequest = (async (req,res) => {
    return json(res,200,restrictState({
     version:(await get('SELECT version FROM workspace_revision WHERE slot=1')).version,user, salaryReports:true, salaryExcel:true, portals:selectablePortals,
     notificationUnread:admin?undefined:await notices.unread(user.id),
-    claims:grant&&!grant.includes('Salary')?[]:await listClaims(admin?null:user.id),salaryBanks,closedThrough:lastClosed(today),
+    claims:grant&&!grant.includes('Salary')?[]:await listClaims(admin?null:user.id),salaryBanks,closedThrough:lastClosed(today),claimsPaused:await claimsPaused(db),
     payroll:admin&&(!grant||grant.includes('Salary'))?await payrollRows(db):undefined,
     salaryProjects:admin?undefined:await projectEarnings(db,user.id),
     reuseBank:admin?undefined:await get('SELECT claim_id AS id,bank,substr(account_number,length(account_number)-3,4) AS ending FROM salary_claims WHERE member=? ORDER BY claimed_on DESC,claim_id DESC LIMIT 1',user.id),
@@ -1575,7 +1582,7 @@ if(notices){
   await expireCorrections(db,notices);
   await notices.reminders();
   const today=indiaDay();
-  if(today!==salaryChecked&&today.slice(-2)>='04'){
+  if(today!==salaryChecked){
    await remind(db,notices,today);
    salaryChecked=today;
   }

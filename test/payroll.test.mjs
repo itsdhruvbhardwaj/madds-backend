@@ -7,11 +7,11 @@ import {studio} from '../test-support/studio.mjs';
 import {workMonth,lastClosed,remind} from '../src/pr/payroll.mjs';
 
 test('IST month boundary, grace period and late credits across a year',()=>{
- assert.equal(lastClosed('2027-01-03'),'2026-11');
- assert.equal(lastClosed('2027-01-04'),'2026-12');
- assert.equal(workMonth('2026-12-31 18:29:59','2027-01-03'),'2026-12');
- assert.equal(workMonth('2026-12-31 18:30:00','2027-01-03'),'2027-01');
- assert.equal(workMonth('2026-12-31 18:29:59','2027-01-04'),'2027-01');
+ assert.equal(lastClosed('2027-01-01'),'2026-11');
+ assert.equal(lastClosed('2027-01-02'),'2026-12');
+ assert.equal(workMonth('2026-12-31 18:29:59','2027-01-01'),'2026-12');
+ assert.equal(workMonth('2026-12-31 18:30:00','2027-01-01'),'2027-01');
+ assert.equal(workMonth('2026-12-31 18:29:59','2027-01-02'),'2027-01');
  assert.equal(workMonth('2026-11-30 10:20:00','2027-01-01'),'2027-01');
 });
 
@@ -29,6 +29,14 @@ test('archived assistance, saved accounts, partial failures, exports and history
  const bank={month:'2024-01',bank:'HDFC Bank',holder:'Test',accountNumber:'001234567890',ifsc:'HDFC0000001',branch:'Demo'};
  await call(2,'claimSalary',{...bank,month:today.slice(0,7)},409);
  await call(2,'claimSalary',{...bank,expectedPaise:251},409);
+ assert.equal((await call(1,'state')).claimsPaused,false);
+ await call(2,'setSalaryClaims',{mode:'off'},403);
+ await call(1,'setSalaryClaims',{mode:'off'});
+ assert.equal((await call(2,'state')).claimsPaused,true);
+ await call(2,'claimSalary',bank,409);
+ await call(1,'salaryReminder',{member:2,month:bank.month},409);
+ await call(1,'setSalaryClaims',{mode:'on'});
+ await call(2,'claimSalary',{...bank,month:today.slice(0,7)},409);
  await call(2,'claimSalary',bank);
  const member=await call(2,'state');
  assert.equal(member.reuseBank.ending,'7890');
@@ -94,7 +102,15 @@ test('salary opening and reminder are deduplicated across job runs',async t=>{
   titles.push(title);
   db.prepare('INSERT INTO pr_notifications(id,member,kind,title,message,batch,created) VALUES(?,?,?,?,?,?,1)').run(batch,member,kind,title,message,batch);
  }};
- for(const day of ['03','04','04','05','06','06','07'])await remind(adapter,notices,'2027-01-'+day);
+ db.exec("INSERT INTO studio_settings(name) VALUES('salary_claims_paused')");
+ await remind(adapter,notices,'2027-01-02');
+ assert.deepEqual(titles,[]);
+ db.exec("DELETE FROM studio_settings WHERE name='salary_claims_paused'");
+ await remind(adapter,notices,'2027-01-01');
+ assert.deepEqual(titles,[]);
+ await remind(adapter,notices,'2027-01-02');
+ assert.deepEqual(titles,['Salary available']);
+ for(const day of ['02','03','04','05','06','06','07'])await remind(adapter,notices,'2027-01-'+day);
  assert.deepEqual(titles,['Salary available','Salary claim reminder']);
 });
 

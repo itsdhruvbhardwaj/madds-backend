@@ -5,8 +5,11 @@ export const paymentSchema=`CREATE TABLE IF NOT EXISTS salary_payments(
  paid_on TEXT NOT NULL,method TEXT NOT NULL,reference TEXT NOT NULL UNIQUE,
  recorded_by INTEGER NOT NULL REFERENCES users(id),recorded_at TEXT NOT NULL)`;
 
+function claimsOpenThisMonth(today){
+ return Number(today.slice(-2))>=2;
+}
 export function lastClosed(today){
- const shift=Number(today.slice(-2))>=4?1:2;
+ const shift=claimsOpenThisMonth(today)?1:2;
  return new Date(Date.UTC(+today.slice(0,4),+today.slice(5,7)-1-shift,1)).toISOString().slice(0,7);
 }
 export function workMonth(created,today){
@@ -66,9 +69,17 @@ export async function recordPayments(db,notices,admin,items,today){
  }
 }
 
+export async function claimsPaused(db){
+ return Boolean(await db.get("SELECT name FROM studio_settings WHERE name='salary_claims_paused'"));
+}
+
 export async function remind(db,notices,today,member=null,period=null){
+ if(await claimsPaused(db)){
+  if(member!==null)fail('Salary claims are paused.',409);
+  return;
+ }
  const closed=lastClosed(today);
- if(member===null&&today.slice(-2)<'04')return;
+ if(member===null&&!claimsOpenThisMonth(today))return;
  const rows=await db.all(`SELECT s.member,s.month FROM salary_months s JOIN users u ON u.id=s.member
  LEFT JOIN salary_claim_months m ON m.member=s.member AND m.month=s.month
  WHERE u.active=1 AND u.archived_at IS NULL AND s.paise>0 AND s.month<=? AND m.claim_id IS NULL`+
