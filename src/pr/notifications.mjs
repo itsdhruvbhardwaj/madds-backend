@@ -61,9 +61,30 @@ export async function notifications(db,subject,{send=(...args)=>webpush.sendNoti
   if(sub)await run('DELETE FROM pr_push_devices WHERE endpoint=? AND device<>?',sub.endpoint,data.device);
   await run('INSERT INTO pr_push_devices(device,member,endpoint,p256dh,auth,permission,checked) VALUES(?,?,?,?,?,?,?) ON CONFLICT(device) DO UPDATE SET member=excluded.member,endpoint=excluded.endpoint,p256dh=excluded.p256dh,auth=excluded.auth,permission=excluded.permission,checked=excluded.checked',data.device,user.id,sub?.endpoint??null,sub?.p256dh??null,sub?.auth??null,data.permission,Date.now());
  }
+ // Test pushes never enter the member inbox or the normal delivery queue.
+ const testing=new Map();
+ async function testDevice(user,data){
+  if(user.role!=='team'||!validDevice(data.device))fail('Choose your own registered device.',403);
+  const row=await get("SELECT endpoint,p256dh,auth FROM pr_push_devices WHERE device=? AND member=? AND permission='granted'",data.device,user.id);
+  if(!row?.endpoint||row.endpoint!==data.endpoint)fail('Device registration changed. Refresh notifications and retry.',409);
+  const now=Date.now();
+  for(const [id,until] of testing)if(until<=now)testing.delete(id);
+  if(testing.has(user.id))fail('Wait 10 seconds before sending another test.',429);
+  testing.set(user.id,now+10000);
+  try{
+   await send({endpoint:row.endpoint,keys:{p256dh:row.p256dh,auth:row.auth}},
+    JSON.stringify({kind:'device-test',id:'device-test',title:'Madds Socials',body:'Test successful. This device can receive notifications.'}),
+    {TTL:60,timeout:8000,vapidDetails:{subject,publicKey:keys.public_key,privateKey:keys.private_key}});
+   return {accepted:true};
+  }catch(error){
+   if([404,410].includes(error.statusCode))return {expired:true};
+   if([401,403].includes(error.statusCode))fail('Push service rejected the server credentials. Contact the admin.',502);
+   fail('Push service could not confirm the test. Check your connection and retry.',502);
+  }
+ }
  async function unread(member){return Number((await get('SELECT COUNT(*) AS n FROM pr_notifications WHERE member=? AND read_at IS NULL',member)).n);}
  async function inbox(user){
-  return {publicKey:keys.public_key,unread:await unread(user.id),items:await all('SELECT n.id,n.kind,n.title,n.message,n.post_task,n.link_task,n.created,n.read_at,t.destination,t.project FROM pr_notifications n LEFT JOIN pr_notification_targets t ON t.notification=n.id WHERE n.member=? ORDER BY n.created DESC,n.id LIMIT 100',user.id)};
+  return {deviceTest:true,publicKey:keys.public_key,unread:await unread(user.id),items:await all('SELECT n.id,n.kind,n.title,n.message,n.post_task,n.link_task,n.created,n.read_at,t.destination,t.project FROM pr_notifications n LEFT JOIN pr_notification_targets t ON t.notification=n.id WHERE n.member=? ORDER BY n.created DESC,n.id LIMIT 100',user.id)};
  }
  async function markRead(user,id){
   if(!validDevice(id))fail('Invalid notification.');
@@ -198,5 +219,5 @@ export async function notifications(db,subject,{send=(...args)=>webpush.sendNoti
    }));
   }catch{console.warn('Notification delivery pending. Will retry.');}finally{running=false;}
  }
- return {enqueue,taskEvent,register,unread,inbox,markRead,opened,adminStatus,general,remindUnopened,reminders,drain,logout:(user,device)=>validDevice(device)?run('DELETE FROM pr_push_devices WHERE member=? AND device=?',user.id,device):null};
+ return {enqueue,taskEvent,register,testDevice,unread,inbox,markRead,opened,adminStatus,general,remindUnopened,reminders,drain,logout:(user,device)=>validDevice(device)?run('DELETE FROM pr_push_devices WHERE member=? AND device=?',user.id,device):null};
 }

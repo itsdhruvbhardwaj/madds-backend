@@ -278,6 +278,8 @@ function proofMode(task){
  if(task.portal==='Instagram')return 'screenshot';
  return ['legacy','link'].includes(task.submission_mode)?'both':task.submission_mode;
 }
+// Keep only short-lived server-computed fingerprints, never failed image bytes.
+const pngRetries=new Map();
 async function engagementProof(task,data,identity,previous){
  const mode=proofMode(task);
  if(!['screenshot','both','link_only'].includes(mode))fail('This task has an unsupported submission requirement.');
@@ -294,7 +296,7 @@ async function engagementProof(task,data,identity,previous){
  }
  const newImage=data.screenshot||(typeof data.evidence==='string'&&data.evidence.startsWith('data:image/')?data.evidence:'');
  if(!newImage&&previous?.status!=='Rejected'&&previous?.cloud_id&&previous.account_key===identity.key){
-  return {format:mode,evidence:previous.evidence,evidenceHash:previous.image_hash,link,cloudId:previous.cloud_id,imageHash:previous.image_hash,comment:previous.comment_text,review:previous.ocr_review,scan:previous.ai_scan};
+  return {format:mode,evidence:previous.evidence,evidenceHash:previous.evidence_hash,link,cloudId:previous.cloud_id,imageHash:previous.image_hash,comment:previous.comment_text,review:previous.ocr_review,scan:previous.ai_scan};
  }
  if(!newImage&&previous)fail('Upload a screenshot showing your username and full comment so we can check this proof.',422);
  // Installed clients may still send a JSON data URL. New clients upload the original file.
@@ -302,10 +304,33 @@ async function engagementProof(task,data,identity,previous){
  const match=!file&&typeof newImage==='string'&&newImage.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/]+={0,2})$/);
  if(!file&&!match)fail('Upload a PNG, JPG, or WebP screenshot.');
  const bytes=file?Buffer.from(await newImage.arrayBuffer()):Buffer.from(match[2],'base64');
- const imageHash=createHash('sha256').update(bytes).digest('hex');
- if(previous?.account_key&&previous.account_key!==identity.key&&imageHash===previous.image_hash)
+ const evidenceHash=createHash('sha256').update(bytes).digest('hex');
+ // Re-uploading the same converted PNG on edit must retain its source fingerprint.
+ let imageHash=previous?.evidence_hash===evidenceHash&&previous.image_hash?previous.image_hash:evidenceHash;
+ const scope=JSON.stringify([task.member,task.id,previous?.id,identity.key,data.assignedComment]);
+ if(data.pngRetry){
+  const prior=pngRetries.get(data.pngRetry);
+  if(!prior||prior.until<Date.now()||prior.scope!==scope||!file||newImage.type!=='image/png')
+   fail('Screenshot retry expired. Please select the original and submit again.',409);
+  pngRetries.delete(data.pngRetry);
+  imageHash=prior.hash;
+ }
+ if(previous?.account_key&&previous.account_key!==identity.key&&
+    [imageHash,evidenceHash].some(hash=>hash===previous.image_hash||hash===previous.evidence_hash))
   fail('Upload a different screenshot showing the new username.',422);
- const prepared=await imageJob(()=>prepareImage(bytes,file?newImage.type:'image/'+match[1]));
+ let prepared;
+ try{
+  prepared=await imageJob(()=>prepareImage(bytes,file?newImage.type:'image/'+match[1]));
+ }catch(error){
+  if(file&&!data.pngRetry&&error.proofReason==='decode_failed'){
+   const now=Date.now();
+   for(const [token,item] of pngRetries)if(item.until<=now)pngRetries.delete(token);
+   if(pngRetries.size>=256)pngRetries.delete(pngRetries.keys().next().value);
+   error.pngRetry=randomBytes(24).toString('hex');
+   pngRetries.set(error.pngRetry,{scope,hash:evidenceHash,until:now+120000});
+  }
+  throw error;
+ }
  // Scan once outside the transaction. Unverified screenshots remain submitted for admin review.
  const expected=task.assigned_comments?(previous?previous.assigned_comment:data.assignedComment):null;
  const otherComments=expected?(await all('SELECT assigned_comments FROM engagement_tasks WHERE campaign=? AND task_key=? AND deleted=0',task.campaign,task.task_key))
@@ -314,7 +339,7 @@ async function engagementProof(task,data,identity,previous){
  if(scan?.status==='comment_missing')fail('Assigned comment not found. Upload a screenshot showing the full posted comment for this slot.',422);
  const asset=await uploadProof(task.campaign,await imageJob(()=>optimizedProof(prepared)));
  data.createdAssets.push(asset.id);
- return {format:mode,evidence:asset.url,evidenceHash:imageHash,imageHash,cloudId:asset.id,link,comment:scan?.comment??null,review:null,scan:scan?.status??null};
+ return {format:mode,evidence:asset.url,evidenceHash,imageHash,cloudId:asset.id,link,comment:scan?.comment??null,review:null,scan:scan?.status??null};
 }
 // Match the roster's equal monthly shares, while reserving any larger assigned workload.
 async function reservations(){
@@ -703,7 +728,7 @@ const proofQuery=`SELECT s.assigned_comment,s.id,s.task,s.format,s.username,s.co
  t.task_key,t.deleted AS task_deleted,t.urgent_deadline,t.campaign,t.member,t.title,t.portal,t.target_url,t.due,t.submission_mode,
  t.status AS task_status,u.name,c.title AS "campaignTitle",
  EXISTS(SELECT 1 FROM engagement_submissions d JOIN engagement_tasks dt ON d.task=dt.id
-  WHERE dt.task_key=t.task_key AND d.evidence_hash=s.evidence_hash AND d.id<>s.id AND dt.member<>t.member) AS duplicate
+  WHERE dt.task_key=t.task_key AND (d.evidence_hash IN (s.evidence_hash,s.image_hash) OR d.image_hash IN (s.evidence_hash,s.image_hash)) AND d.id<>s.id AND dt.member<>t.member) AS duplicate
  FROM engagement_submissions s JOIN engagement_tasks t ON s.task=t.id JOIN campaigns c ON t.campaign=c.id JOIN users u ON t.member=u.id `;
 
 async function savedProof(task,id,prior){
@@ -1216,6 +1241,11 @@ const handleRequest = (async (req,res) => {
    }
    if(req.method==='POST'){
     const data=await body(req);
+    if(data.action==='testDevice'){
+     const current=await findSessionUser();
+     if(!current)fail('Your session ended. Sign in again.',401);
+     return json(res,200,await notices.testDevice(current,data));
+    }
     const result=await db.transaction(async()=>{
      const current=await findSessionUser();
      if(!current)fail('Your session ended. Sign in again.',401);
@@ -1460,7 +1490,7 @@ const handleRequest = (async (req,res) => {
   return json(res,200,result ?? {ok:true});
  } catch (error) {
   if (!error.status) console.error(error);
-  json(res,error.status ?? 500,{error:error.status ? error.message : 'Something went wrong. Try again.'});
+  json(res,error.status ?? 500,{pngRetry:error.pngRetry,error:error.status ? error.message : 'Something went wrong. Try again.'});
  }
 });
 

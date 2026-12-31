@@ -28,7 +28,7 @@ export async function prepareImage(bytes,mime,log=console.warn){
  const info={bytes:bytes.length};
  function reject(reason,message,status=400){
   log('[proof-image]',JSON.stringify({...info,reason}));
-  throw Object.assign(new Error(message),{status});
+  throw Object.assign(new Error(message),{status,proofReason:reason});
  }
  if(!bytes.length)reject('empty','The screenshot is empty. Select the original file again.');
  if(bytes.length>maxBytes)reject('file_size','Screenshot must be 15 MB or smaller.');
@@ -66,6 +66,7 @@ export async function prepareImage(bytes,mime,log=console.warn){
    .flatten({background:'#fff'}).toColourspace('srgb').png({compressionLevel:1}).toBuffer();
  }catch(error){
   if(/memory|allocation/i.test(error.message))reject('memory','Image processing is busy. Retry or crop the screenshot.',503);
+  info.decoder=/png/i.test(error.message)?'png':/jpeg/i.test(error.message)?'jpeg':/webp/i.test(error.message)?'webp':'processing';
   reject('decode_failed','Could not decode the full screenshot. Re-export it or take a new screenshot.',422);
  }
 }
