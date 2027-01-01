@@ -28,7 +28,7 @@ export async function commentOptions(db,member){
   FROM engagement_tasks mine
   JOIN engagement_tasks t ON t.task_key=mine.task_key AND t.campaign=mine.campaign AND t.portal=mine.portal
   JOIN engagement_submissions s ON s.task=t.id
-  WHERE mine.member=? AND mine.deleted=0 AND s.status<>'Rejected' AND s.account_key IS NOT NULL
+  WHERE mine.member=? AND mine.deleted=0 AND (s.status<>'Rejected' OR mine.task_key LIKE 'vote-%') AND s.account_key IS NOT NULL
   GROUP BY mine.task_key,mine.portal,s.account_key`,member);
  for(const row of rows){
   const key=row.portal+'/'+row.account_key;

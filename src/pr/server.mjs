@@ -1,6 +1,7 @@
 import {reportSchema,salaryReport} from './salary-reports.mjs';
 import {accessSchema,accessControl,permitted,restrictState} from './admin-access.mjs';
-import {paymentSchema,workMonth,lastClosed,payrollRows,projectEarnings,recordPayments,remind,claimsPaused} from './payroll.mjs';
+import sharp from 'sharp';
+import {preferenceSchema,paymentSchema,workMonth,lastClosed,payrollRows,projectEarnings,recordPayments,remind,claimsPaused} from './payroll.mjs';
 import {fail,field,emailField,googleIdentity,body,json,firebase,configured} from '../shared/http.mjs';
 import {openDatabase} from '../shared/database.mjs';
 import {allowedOrigin} from '../shared/origin.mjs';
@@ -89,6 +90,7 @@ await db.transaction(async ()=>{
  await db.exec(mailSchema);
  await db.exec(financeSchema);
  await db.exec(paymentSchema);
+ await db.exec(preferenceSchema);
 });
 
 // Account identity is the user ID, email and Google UID. Older installs also indexed display names.
@@ -335,7 +337,7 @@ async function engagementProof(task,data,identity,previous){
  const expected=task.assigned_comments?(previous?previous.assigned_comment:data.assignedComment):null;
  const otherComments=expected?(await all('SELECT assigned_comments FROM engagement_tasks WHERE campaign=? AND task_key=? AND deleted=0',task.campaign,task.task_key))
   .flatMap(row=>JSON.parse(row.assigned_comments||'[]')).filter(line=>line!==expected):[];
- const scan=task.portal==='Instagram'?await scanProof({bytes:prepared,member:task.member,username:identity.username,platform:task.portal,expected,otherComments}):null;
+ const scan=task.portal==='Instagram'?await scanProof({voting:votingTask(task),bytes:prepared,member:task.member,username:identity.username,platform:task.portal,expected,otherComments}):null;
  if(scan?.status==='comment_missing')fail('Assigned comment not found. Upload a screenshot showing the full posted comment for this slot.',422);
  const asset=await uploadProof(task.campaign,await imageJob(()=>optimizedProof(prepared)));
  data.createdAssets.push(asset.id);
@@ -494,12 +496,28 @@ function payRate(value){
  if(!Number.isFinite(Number(value))||paise<1||paise>10000000||Math.abs(Number(value)*100-paise)>0.000001)fail('Enter a price in rupees with at most two decimal places.');
  return paise;
 }
-const salaryBanks=['State Bank of India','HDFC Bank','ICICI Bank','Axis Bank','Punjab National Bank','Bank of Baroda','Canara Bank','Union Bank of India','Bank of India','Indian Bank','Kotak Mahindra Bank','IDFC FIRST Bank','Other'];
+async function preparePreference(data){
+ if(!['UPI','Cash'].includes(data.preference))fail('Choose UPI or Cash. Refresh the salary page if needed.');
+ if(data.preference==='Cash'){
+  if(data.qr)fail('Remove the QR screenshot for cash payments.');
+  return;
+ }
+ if(typeof data.qr!=='string'||data.qr.length>2000000||!/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(data.qr))fail('Upload your UPI QR screenshot.');
+ data.qr=await imageJob(async()=>{
+  try{
+   const image=sharp(Buffer.from(data.qr.split(',')[1],'base64'),{limitInputPixels:3240000,failOn:'error'});
+   const meta=await image.metadata();
+   if(meta.format!=='jpeg'||Math.min(meta.width,meta.height)<150||Math.max(meta.width,meta.height)>1800)throw Error();
+   const bytes=await image.rotate().jpeg({quality:95}).toBuffer();
+   return 'data:image/jpeg;base64,'+bytes.toString('base64');
+  }catch{fail('Upload a clear UPI QR screenshot, at least 150 pixels on each side.')}
+ });
+}
 async function listClaims(member){
- const rows=await all('SELECT r.delivery,r.attempt,r.updated,p.paid_on,p.method,p.reference,c.claim_id,c.member,u.name,c.claimed_on,c.status,m.month,m.approved,m.paise FROM salary_claims c JOIN users u ON u.id=c.member JOIN salary_claim_months m ON m.claim_id=c.claim_id LEFT JOIN salary_payments p ON p.claim_id=c.claim_id LEFT JOIN salary_reports r ON r.claim_id=c.claim_id '+(member==null?'':'WHERE c.member=? ')+'ORDER BY c.claimed_on DESC,c.claim_id,m.month',...(member==null?[]:[member]));
+ const rows=await all('SELECT pref.preference,r.delivery,r.attempt,r.updated,p.paid_on,p.method,p.reference,c.claim_id,c.member,u.name,c.claimed_on,c.status,m.month,m.approved,m.paise FROM salary_claims c JOIN users u ON u.id=c.member JOIN salary_claim_months m ON m.claim_id=c.claim_id LEFT JOIN salary_preferences pref ON pref.claim_id=c.claim_id LEFT JOIN salary_payments p ON p.claim_id=c.claim_id LEFT JOIN salary_reports r ON r.claim_id=c.claim_id '+(member==null?'':'WHERE c.member=? ')+'ORDER BY c.claimed_on DESC,c.claim_id,m.month',...(member==null?[]:[member]));
  const claims=new Map();
  for(const row of rows){
-  if(!claims.has(row.claim_id))claims.set(row.claim_id,{report:member==null&&row.delivery?{delivery:row.delivery,attempt:row.attempt,updated:row.updated}:undefined,id:row.claim_id,member:row.member,paidOn:row.paid_on,method:row.method,reference:row.reference,name:row.name,date:row.claimed_on,status:row.status,months:[],approved:0,amount:0});
+  if(!claims.has(row.claim_id))claims.set(row.claim_id,{preference:row.preference,report:member==null&&row.delivery?{delivery:row.delivery,attempt:row.attempt,updated:row.updated}:undefined,id:row.claim_id,member:row.member,paidOn:row.paid_on,method:row.method,reference:row.reference,name:row.name,date:row.claimed_on,status:row.status,months:[],approved:0,amount:0});
   const claim=claims.get(row.claim_id);
   claim.months.push(row.month);
   claim.approved+=Number(row.approved);
@@ -541,6 +559,8 @@ function visibleTasks(rows,admin){
 
 // Original task keys are hexadecimal. Version new Instagram groups without
 // migrating historical rows or changing the IDs referenced by existing proofs.
+// Immutable task type, following the existing ig2- key convention.
+function votingTask(task){return task?.task_key?.startsWith('vote-')}
 function isUsernameTask(task){
  return task?.portal==='Instagram'&&task.task_key?.startsWith('ig2-');
 }
@@ -608,9 +628,15 @@ async function saveEngagementTask(data,taskKey=null,urgent=false){
  const title=field(data.title,'Task name');
  const instructions=data.instructions===undefined?(previous?.instructions??''):data.instructions;
  if(typeof instructions!=='string'||instructions.length>1500)fail('Task instructions must be text up to 1,500 characters.');
+ const voting=previous?votingTask(previous):data.taskType==='voting';
+ if(data.taskType!==undefined&&data.taskType!==(voting?'voting':'regular'))fail('Task type cannot be changed.',409);
+ if(voting){
+  if(urgent||data.portal&&data.portal!=='Instagram'||data.commentPlan)fail('Voting requires Instagram and one screenshot per ID.');
+  data={...data,portal:'Instagram',submissionMode:'screenshot',commentsPerId:1,submissionLimit:1,usernamesPerMember:undefined};
+ }
  const portal=field(data.portal,'Platform');
  if(!selectablePortals.includes(portal))fail('Choose a supported task platform.');
- const taskPay=data.keepPay?(previous?.pay_paise??null):payRate(data.taskPay);
+ const taskPay=voting?100:data.keepPay?(previous?.pay_paise??null):payRate(data.taskPay);
  const commentsPerId=portal==='Instagram'?commentLimit(data.commentsPerId??(previous?.portal==='Instagram'?previous.comments_per_id:1)):1;
  const byUsername=previous?isUsernameTask(previous):portal==='Instagram'&&data.usernamesPerMember!==undefined;
  if(byUsername&&(portal!=='Instagram'||data.usernamesPerMember===undefined))fail('Keep this Instagram task on Instagram and refresh the editor.',409);
@@ -654,7 +680,7 @@ async function saveEngagementTask(data,taskKey=null,urgent=false){
  const used=Math.max(0,...assignments.map(row=>Number(row.active_proofs)));
  if(assignments.some(row=>Number(row.proofs))){
   if(portal==='Instagram'&&commentsPerId<previous.comments_per_id)await checkLimitChange(db,project,taskKey,commentsPerId);
-  if(submissionLimit<used)fail('A member already submitted '+used+' proofs. Set the limit to at least '+used+'.',409);
+  if(!voting&&submissionLimit<used)fail('A member already submitted '+used+' proofs. Set the limit to at least '+used+'.',409);
   if(assignments.some(row=>Number(row.proofs)>0&&!selected.has(row.member)))fail('Members who submitted proof must remain on this task.',409);
   if(portal!==previous.portal||submissionMode!==proofMode(previous)){
    fail('This task has submissions. Keep its platform and proof type unchanged.',409);
@@ -662,7 +688,7 @@ async function saveEngagementTask(data,taskKey=null,urgent=false){
  }
 
  const plan=await commentPlan(data,portal,selected,assignments,submissionLimit);
- const key=taskKey||(byUsername?'ig2-':'')+randomBytes(16).toString('hex');
+ const key=taskKey||(voting?'vote-':byUsername?'ig2-':'')+randomBytes(16).toString('hex');
  const values=[title,instructions.trim(),portal,targetUrl,endDate,submissionMode,submissionLimit,commentsPerId,deadline,startDate,endDate,taskPay,window?.expires_at??null];
  if(previous){
   for(const row of assignments){
@@ -684,6 +710,14 @@ async function saveEngagementTask(data,taskKey=null,urgent=false){
   const inserted=await get('INSERT INTO engagement_tasks(campaign,task_key,member,title,instructions,portal,target_url,due,submission_mode,submission_limit,comments_per_id,urgent_deadline,start_date,end_date,pay_paise,expires_at,task_state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id',project,key,member,...values,previous?.task_state??'Active');
   if(plan)await run('UPDATE engagement_tasks SET assigned_comments=? WHERE id=?',plan.get(member),inserted.id);
   await notices.taskEvent('post',inserted.id,'assigned','New task assigned');
+ }
+ if(voting){
+  const slots=await all(`SELECT t.id,u.social_accounts,(SELECT COUNT(*) FROM engagement_submissions s WHERE s.task=t.id) AS used
+   FROM engagement_tasks t JOIN users u ON u.id=t.member WHERE t.campaign=? AND t.task_key=? AND t.deleted=0`,project,key);
+  for(const row of slots){
+   const ids=new Set(JSON.parse(row.social_accounts||'[]').filter(a=>a.platform==='Instagram').map(a=>accountKey(a.username)));
+   await run('UPDATE engagement_tasks SET submission_limit=? WHERE id=?',Math.max(1,ids.size,Number(row.used)),row.id);
+  }
  }
  return {taskKey:key};
 }
@@ -709,7 +743,12 @@ async function checkComment(data,user,editing){
  if(!['Assigned','Changes requested','Submitted','Approved','Rejected'].includes(task.status))fail('This task is not open for submissions.',409);
  if(!task.assigned)fail('You are no longer assigned to this project.',403);
  const identity=commentIdentity(task,data.username,prior);
- if(!editing&&Number(task.submissions_used)>=task.submission_limit)fail('You have used all submissions for this task.',409);
+ if(votingTask(task)){
+  if(prior&&identity.key!==prior.account_key)fail('Keep the original Instagram ID when correcting voting proof.',409);
+  if(await get(`SELECT s.id FROM engagement_submissions s JOIN engagement_tasks t ON t.id=s.task
+   WHERE t.task_key=? AND t.campaign=? AND s.account_key=? AND s.id<>? LIMIT 1`,task.task_key,task.campaign,identity.key,prior?.id??-1))
+   fail('This Instagram ID already has a voting proof for this task.',409);
+ }else if(!editing&&Number(task.submissions_used)>=task.submission_limit)fail('You have used all submissions for this task.',409);
  await checkUsernameSlot(task,identity.key,prior?.id);
  const uploadTask=data.preparedProof?.task;
  if(uploadTask&&(identity.key!==data.preparedProof.accountKey||prior?.status!==data.preparedProof.previousStatus||prior?.evidence_hash!==data.preparedProof.previousHash)){
@@ -723,7 +762,7 @@ async function checkComment(data,user,editing){
 }
 
 // Share the workspace projection so the save response never exposes storage credentials or private URLs.
-const proofQuery=`SELECT s.assigned_comment,s.id,s.task,s.format,s.username,s.comment_text,s.ocr_review,s.ai_scan,
+const proofQuery=`SELECT CASE WHEN t.task_key LIKE 'vote-%' THEN s.awarded_paise END AS voting_paise,s.assigned_comment,s.id,s.task,s.format,s.username,s.comment_text,s.ocr_review,s.ai_scan,
  COALESCE(s.link,CASE WHEN s.format='link' THEN s.evidence END) AS evidence,s.link,s.evidence_hash,s.status,s.feedback,s.created,s.correction_until,
  t.task_key,t.deleted AS task_deleted,t.urgent_deadline,t.campaign,t.member,t.title,t.portal,t.target_url,t.due,t.submission_mode,
  t.status AS task_status,u.name,c.title AS "campaignTitle",
@@ -760,18 +799,9 @@ const mutations = {
   const row=await get('SELECT approved,paise FROM salary_months WHERE member=? AND month=?',user.id,month);
   if(!row||Number(row.approved)<1||!Number.isSafeInteger(Number(row.paise))||Number(row.paise)<=0)fail('This month has no approved submissions to claim.',409);
   if(data.expectedPaise!=null&&Number(data.expectedPaise)!==Number(row.paise))fail('Earnings changed. Refresh before claiming.',409);
-  if(data.reuse){
-   const prior=await get('SELECT bank,holder,account_number,ifsc,branch FROM salary_claims WHERE claim_id=? AND member=?',data.reuse,user.id);
-   if(!prior)fail('Choose your own saved bank details.',409);
-   data={bank:salaryBanks.includes(prior.bank)?prior.bank:'Other',otherBank:prior.bank,holder:prior.holder,accountNumber:prior.account_number,ifsc:prior.ifsc,branch:prior.branch};
-  }
-  if(!salaryBanks.includes(data.bank))fail('Select a bank.');
-  const bank=data.bank==='Other'?field(data.otherBank,'Bank name',100):data.bank;
-  const holder=field(data.holder,'Account holder name',120),branch=field(data.branch,'Branch',120);
-  const account=field(data.accountNumber,'Account number',24),ifsc=field(data.ifsc,'IFSC',11).toUpperCase();
-  if(!/^\d{6,24}$/.test(account)||!/^\w{4}0[A-Z0-9]{6}$/.test(ifsc)||!/^[A-Z]{4}/.test(ifsc))fail('Check the account number and IFSC.');
   const id=randomBytes(12).toString('hex');
-  await run('INSERT INTO salary_claims(claim_id,member,claimed_on,status,bank,holder,account_number,ifsc,branch) VALUES(?,?,?,?,?,?,?,?,?)',id,user.id,indiaDay(),'In progress',bank,holder,account,ifsc,branch);
+  await run('INSERT INTO salary_claims(claim_id,member,claimed_on,status,bank,holder,account_number,ifsc,branch) VALUES(?,?,?,?,?,?,?,?,?)',id,user.id,indiaDay(),'In progress','','','','','');
+  await run('INSERT INTO salary_preferences(claim_id,preference,qr) VALUES(?,?,?)',id,data.preference,data.qr??null);
   await run('INSERT INTO salary_claim_months(member,month,claim_id,approved,paise) VALUES(?,?,?,?,?)',user.id,month,id,row.approved,row.paise);
   await notices.enqueue(user.id,'salary','Salary claim received','Your '+month+' claim is pending payment.',{destination:'salary'});
  },
@@ -913,6 +943,8 @@ const mutations = {
   const proof=data.preparedProof;
   const inserted=await get('INSERT INTO engagement_submissions(task,format,evidence,evidence_hash,link,cloud_id,image_hash,username,account_key,comment_text,ocr_review,ai_scan,assigned_comment) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id',task.id,proof.format,proof.evidence,proof.evidenceHash,proof.link,proof.cloudId,proof.imageHash,identity.username,identity.key,proof.comment,proof.review,proof.scan,task.assigned_comments?data.assignedComment:null);
   await run("UPDATE engagement_tasks SET status='Submitted' WHERE id=?",task.id);
+  if(votingTask(task))await run(`UPDATE engagement_tasks SET submission_limit=(SELECT COUNT(*) FROM engagement_submissions WHERE task=?)
+   WHERE id=? AND submission_limit<(SELECT COUNT(*) FROM engagement_submissions WHERE task=?)`,task.id,task.id,task.id);
   return savedProof(task,inserted.id);
  },
  async editEngagement(data,user){
@@ -924,9 +956,10 @@ const mutations = {
   return savedProof(task,submission.id,submission);
  },
  async deleteEngagement(data,user){
-  const proof=await get('SELECT s.* FROM engagement_submissions s JOIN engagement_tasks t ON t.id=s.task WHERE s.id=? AND t.member=?',Number(data.submission),user.id);
+  const proof=await get('SELECT s.*,t.task_key FROM engagement_submissions s JOIN engagement_tasks t ON t.id=s.task WHERE s.id=? AND t.member=?',Number(data.submission),user.id);
   if(!proof)fail('Task submission unavailable.',404);
   if(data.proofHash&&data.proofHash!==proof.evidence_hash)fail('The proof changed. Refresh and try again.',409);
+  if(votingTask(proof))fail('Voting proofs cannot be deleted. Edit your submission instead.',409);
   if(proof.status==='Approved')fail('Approved submissions cannot be deleted.',409);
   await run('DELETE FROM engagement_submissions WHERE id=?',proof.id);
   if(proof.cloud_id)await enqueueCleanup(proof.cloud_id);
@@ -935,7 +968,7 @@ const mutations = {
  },
  async reviewEngagement(data){
   const submission=await get(`SELECT s.assigned_comment,s.id,s.task,s.status,s.created,s.evidence_hash,s.approved_month,s.awarded_paise,s.account_key,
-   t.member,t.deleted,COALESCE(t.pay_paise,c.pay_paise,250) AS pay_paise
+   t.member,t.deleted,t.task_key,COALESCE(t.pay_paise,c.pay_paise,250) AS pay_paise
    FROM engagement_submissions s JOIN engagement_tasks t ON t.id=s.task JOIN campaigns c ON c.id=t.campaign
    WHERE s.id=?`,Number(data.submission));
   if(!submission)fail('Task submission unavailable.',404);
@@ -943,7 +976,7 @@ const mutations = {
   if(data.proofHash&&data.proofHash!==submission.evidence_hash)fail('The proof changed. Refresh and review the current proof.',409);
   if(!['Approved','Changes requested','Rejected'].includes(data.status))fail('Choose a review decision.');
   if(data.status===submission.status)fail('Choose a different status.',409);
-  if(submission.status==='Rejected'){
+  if(submission.status==='Rejected'&&!votingTask(submission)){
    const task=await get('SELECT * FROM engagement_tasks WHERE id=?',submission.task);
    await validateAssignedComment(task,submission.assigned_comment);
    await checkUsernameSlot(task,submission.account_key);
@@ -953,13 +986,18 @@ const mutations = {
   }
   const feedback=data.status==='Approved'?'':field(data.feedback,'Feedback',1500);
   if(submission.deleted&&data.status==='Changes requested')fail('Members cannot revise proofs for a deleted task.',409);
-  const awarded=submission.status==='Approved'?(submission.awarded_paise??250):submission.pay_paise;
+  let awarded=submission.status==='Approved'?(submission.awarded_paise??250):submission.pay_paise;
+  if(votingTask(submission)&&data.status==='Approved'){
+   if(!['string','number'].includes(typeof data.approvalAmount)||!/^(?:[1-9]|1[0-5])$/.test(String(data.approvalAmount)))
+    fail('Enter a whole amount from ₹1 to ₹15 for voting proof.');
+   awarded=Number(data.approvalAmount)*100;
+  }
   const payrollMonth=await reviseApproval(submission.member,submission.status,data.status,submission.approved_month,submission.created,awarded);
   const correctionUntil=correctionDeadline(data.status);
   await run('UPDATE engagement_submissions SET status=?,feedback=?,approved_month=?,awarded_paise=?,correction_until=? WHERE id=?',data.status,feedback,data.status==='Approved'?payrollMonth:null,data.status==='Approved'?awarded:null,correctionUntil,submission.id);
   const latest=await get('UPDATE engagement_tasks SET status=(SELECT status FROM engagement_submissions WHERE task=? ORDER BY id DESC LIMIT 1) WHERE id=? RETURNING status',submission.task,submission.task);
   await notices.taskEvent('post',submission.task,'review','Submission '+data.status.toLowerCase());
-  return {ok:true,review:{id:submission.id,task:submission.task,status:data.status,feedback,...(correctionUntil?{correction_until:correctionUntil}:{}),taskStatus:latest.status}};
+  return {ok:true,review:{id:submission.id,task:submission.task,status:data.status,feedback,...(votingTask(submission)?{voting_paise:data.status==='Approved'?awarded:null}:{}),...(correctionUntil?{correction_until:correctionUntil}:{}),taskStatus:latest.status}};
  }, async deleteProject(data){
   const id=Number(data.campaign);
   const project=await get('SELECT title,demo FROM campaigns WHERE id=?',id);
@@ -1335,6 +1373,13 @@ const handleRequest = (async (req,res) => {
    res.writeHead(200,{'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','Content-Disposition':'attachment; filename="member-work-breakdown.xlsx"','Cache-Control':'no-store'});
    return res.end(file);
   }
+  if(req.method==='GET'&&path==='/api/salary-qr'){
+   if(!admin)fail('Admin access required.',403);
+   const row=await get("SELECT p.qr FROM salary_preferences p JOIN salary_claims c ON c.claim_id=p.claim_id WHERE p.claim_id=? AND c.status='In progress' AND p.preference='UPI'",routeURL.searchParams.get('id'));
+   if(!row?.qr)fail('This payment QR is no longer available.',404);
+   res.setHeader('Cache-Control','private, no-store');
+   return json(res,200,{qr:row.qr});
+  }
   if(req.method==='GET'&&path==='/api/salary-sheet'){
    if(!admin)fail('Admin access required.',403);
    const records=await db.transaction(async()=>{
@@ -1346,10 +1391,10 @@ const handleRequest = (async (req,res) => {
    });
    const {default:ExcelJS}=await import('exceljs');
    const book=new ExcelJS.Workbook(),ws=book.addWorksheet('Salary claims',{views:[{state:'frozen',ySplit:1}]});
-   ws.columns=['Claim ID','Member','Claim date (IST)','Months','Approved submissions','Amount (INR)','Status','Bank','Account holder','Account number','IFSC','Branch','Paid on','Method','UTR / reference'].map(header=>({header,width:25}));
+   ws.columns=['Claim ID','Member','Claim date (IST)','Months','Approved submissions','Amount (INR)','Status','Bank','Account holder','Account number','IFSC','Branch','Paid on','Method','UTR / reference','Preference'].map(header=>({header,width:25}));
    const {formatReportDate,reportMonth}=await import('./report-dates.mjs');
    for(const c of records){
-    const row=ws.addRow([c.id,c.name,c.date,c.months.map(reportMonth).join(', '),c.approved,c.amount,c.status,c.bank,c.holder,c.account_number,c.ifsc,c.branch,c.paidOn,c.method,c.reference]);
+    const row=ws.addRow([c.id,c.name,c.date,c.months.map(reportMonth).join(', '),c.approved,c.amount,c.status,c.bank,c.holder,c.account_number,c.ifsc,c.branch,c.paidOn,c.method,c.reference,c.preference||'Bank transfer']);
     formatReportDate(row.getCell(3));
    }
    ws.getColumn(6).numFmt='#,##0.00';ws.getColumn(10).numFmt='@';ws.getRow(1).font={bold:true};
@@ -1400,10 +1445,10 @@ const handleRequest = (async (req,res) => {
    return json(res,200,restrictState({
     version:(await get('SELECT version FROM workspace_revision WHERE slot=1')).version,user, salaryReports:true, salaryExcel:true, portals:selectablePortals,
     notificationUnread:admin?undefined:await notices.unread(user.id),
-    claims:grant&&!grant.includes('Salary')?[]:await listClaims(admin?null:user.id),salaryBanks,closedThrough:lastClosed(today),claimsPaused:await claimsPaused(db),
+    claims:grant&&!grant.includes('Salary')?[]:await listClaims(admin?null:user.id),closedThrough:lastClosed(today),claimsPaused:await claimsPaused(db),
     payroll:admin&&(!grant||grant.includes('Salary'))?await payrollRows(db):undefined,
     salaryProjects:admin?undefined:await projectEarnings(db,user.id),
-    reuseBank:admin?undefined:await get('SELECT claim_id AS id,bank,substr(account_number,length(account_number)-3,4) AS ending FROM salary_claims WHERE member=? ORDER BY claimed_on DESC,claim_id DESC LIMIT 1',user.id),
+
     salary:admin?undefined:(await all('SELECT month,approved,paise FROM salary_months WHERE member=? ORDER BY month DESC',user.id)).map(row=>monthlySalary(row.month,row.approved,row.paise)),
     personalApproved:admin?undefined:Number((await get("SELECT COUNT(*) AS count FROM submissions s JOIN tasks t ON t.id=s.task WHERE t.member=? AND s.status='Approved' AND s.created>=? AND s.created<?",user.id,sqlTime(Date.parse(month+'-01T00:00:00Z')-indiaOffset),sqlTime(Date.UTC(Number(month.slice(0,4)),Number(month.slice(5)),1)-indiaOffset))).count),
     availability:admin?await memberAvailability():undefined,bookings:admin?await reservations():undefined,
@@ -1465,6 +1510,7 @@ const handleRequest = (async (req,res) => {
   if (['saveProfile','claimSalary','saveDraft','submit','submitBatch','submitProject','editLink','submitEngagement','editEngagement','deleteEngagement'].includes(action) === admin) fail('This action is unavailable for your role.',403);
   const isProof=action==='submitEngagement'||action==='editEngagement';
   const data = await body(req,isProof);
+  if(action==='claimSalary'||action==='archivedClaim')await preparePreference(data);
   data.createdAssets=[];
   delete data.preparedProof;
   let result;
@@ -1553,6 +1599,7 @@ if(!readOnly && process.env.RUN_MIGRATIONS==='payroll'){
    (SELECT SUM(m.paise) FROM salary_claim_months m JOIN salary_claims c ON c.claim_id=m.claim_id WHERE c.status='Paid') AS paid`);
   const before=await check();
   await db.exec(paymentSchema);
+  await db.exec(preferenceSchema);
   if(JSON.stringify(before)!==JSON.stringify(await check()))throw Error('Payroll reconciliation failed');
  });
  startup('Payroll table ready, existing counts and balances unchanged');
@@ -1560,6 +1607,7 @@ if(!readOnly && process.env.RUN_MIGRATIONS==='payroll'){
 // Rolling release on existing hosted databases. Avoid historical backfills and
 // skip DDL locks entirely after the first successful upgrade.
 if(hosted && db.postgres && !readOnly && !migrate){
+ if(!await get("SELECT 1 AS present FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='salary_preferences'"))await db.exec(preferenceSchema);
  const columns=await all(`SELECT column_name FROM information_schema.columns
   WHERE table_schema=current_schema() AND ((table_name='engagement_tasks' AND column_name='assigned_comments')
   OR (table_name='engagement_submissions' AND column_name='assigned_comment'))`);

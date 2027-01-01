@@ -65,13 +65,17 @@ function assignedResult(rows,key,expected,readable,otherComments){
 }
 
 // The selected handle and assigned text stay on our server to avoid biasing transcription.
-export function matchComment(rows,username,platform,expected,readable,otherComments=[]){
+export function matchComment(rows,username,platform,expected,readable,otherComments=[],voting=false){
  const key=accountKey(username);
  if(!key||!Array.isArray(rows)||rows.length>50||rows.some(row=>
   typeof row?.author!=='string'||typeof row.text!=='string'||typeof row.clear!=='boolean'||
   row.author.length>150||row.text.length>4000))return {status:'unavailable'};
  if(platform==='Instagram'&&expected)return assignedResult(rows,key,expected,readable,otherComments);
  const matches=rows.filter(row=>accountKey(row.author)===key);
+ if(voting){
+  const count=matches.filter(row=>row.clear&&row.text.trim()).length;
+  return count?{status:'vote_count:'+count}:{status:'uncertain'};
+ }
  if(!matches.length&&platform==='Instagram'&&rows.some(row=>ambiguousHandle(row.author,key))){
   return {status:'uncertain'};
  }
@@ -86,7 +90,7 @@ function logScan(fields){
 
 let active=0;
 const usage=new Map();
-export async function scanProof({bytes,member,username,platform,expected,otherComments},send=fetch,log=logScan){
+export async function scanProof({bytes,member,username,platform,expected,otherComments,voting},send=fetch,log=logScan){
  if(platform!=='Instagram')return null;
  const scanId=crypto.randomUUID();
  function stop(reason){
@@ -152,7 +156,7 @@ export async function scanProof({bytes,member,username,platform,expected,otherCo
   const choice=payload.choices?.[0];
   if(choice?.finish_reason!=='stop')throw new Error();
   const {comments,readable}=JSON.parse(choice.message.content);
-  const result=matchComment(comments,username,platform,expected,readable,otherComments);
+  const result=matchComment(comments,username,platform,expected,readable,otherComments,voting);
   if(result.status==='unavailable')throw new Error();
   return result;
  }

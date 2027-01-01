@@ -549,9 +549,9 @@ test('Finance separates cash and approved costs, project shares of a paid month,
  await call(1,'finance?project=all&month=2025-05&day=2025-05-01',undefined,400);
  const pending=await get();
  assert.deepEqual([pending.received,pending.spent,pending.owed,pending.cash,pending.remaining],[50035,10010,250,40025,39775]);
- await call(2,'claimSalary',{month:'2025-05',bank:'HDFC Bank',holder:'Test',accountNumber:'12345678',ifsc:'HDFC0000001',branch:'Test'});
+ await call(2,'claimSalary',{month:'2025-05',preference:'Cash'});
  assert.equal((await get()).paid,0);
- const payment={id:db.prepare('SELECT claim_id FROM salary_claims').get().claim_id,date:today,reference:'TXN1234',method:'UPI',paise:500};
+ const payment={id:db.prepare('SELECT claim_id FROM salary_claims').get().claim_id,date:today,reference:'TXN1234',method:'Cash',paise:500};
  await call(2,'markSalaryPaid',{payments:[payment]},403);
  await call(1,'markSalaryPaid',{payments:[payment,payment]},409);
  assert.equal((await get()).paid,0);
@@ -962,4 +962,40 @@ test('assigned Instagram proof checks the slot before saving and cannot substitu
  assert.equal(changed.proof.assigned_comment,lines[0]);
  assert.equal(changed.proof.ai_scan,'comment_unverified');
  assert.equal((await call(1,'finance?project=10')).earned,0);
+});
+
+test('voting locks IDs across members and pays only the validated review amount',async t=>{
+ const {call,db,today}=await setup(t,{scan:true});
+ for(const id of [2,3])await call(id,'saveProfile',{mobile:'',accounts:['Alpha','Beta'].map(username=>({platform:'Instagram',username}))});
+ const draft={campaign:10,title:'Vote',taskType:'voting',targetUrl:'https://www.instagram.com/p/example/',startDate:today,endDate:today,members:[2,3]};
+ const {taskKey}=await call(1,'engagementTask',draft);
+ assert.match(taskKey,/^vote-/);
+ const task=id=>db.prepare('SELECT id FROM engagement_tasks WHERE task_key=? AND member=?').get(taskKey,id).id;
+ const upload={task:task(2),username:'Alpha',screenshot:await screenshot('Alpha')};
+ const {proof}=await call(2,'submitEngagement',upload);
+ const submission=proof.id;
+ await call(2,'submitEngagement',upload,409);
+ await call(2,'deleteEngagement',{submission},409);
+ await call(2,'editEngagement',{submission,username:'Beta',screenshot:upload.screenshot},409);
+ const review={submission,status:'Approved'};
+ for(const approvalAmount of [undefined,0,1.5,16,-1,'1e1',[5]])await call(1,'reviewEngagement',{...review,approvalAmount},400);
+ await call(1,'reviewEngagement',{submission,status:'Rejected',feedback:'Wrong post'});
+ await call(3,'submitEngagement',{...upload,task:task(3)},409);
+ await call(1,'reviewEngagement',{...review,approvalAmount:'15'});
+ await call(1,'reviewEngagement',{...review,approvalAmount:'15'},409);
+ const next=await call(2,'submitEngagement',{...upload,username:'Beta',screenshot:await screenshot('Beta')});
+ await call(1,'reviewEngagement',{submission:next.proof.id,status:'Approved',approvalAmount:5});
+ const total=()=>db.prepare('SELECT SUM(paise) AS n FROM salary_months WHERE member=2').get().n;
+ assert.equal(total(),2000);
+ await call(1,'reviewEngagement',{submission,status:'Changes requested',feedback:'Fix proof'});
+ assert.equal(total(),500);
+ await call(1,'editEngagementTask',{...draft,taskKey,taskType:'regular'},409);
+});
+
+test('voting scan only counts readable comments by the exact account',async()=>{
+ const {matchComment}=await import('../src/pr/proof-scan.mjs');
+ const one={author:'@Demo',text:'A',clear:true};
+ const rows=[one,{...one,text:'B'},{...one,author:'demo_'},{...one,clear:false}];
+ assert.equal(matchComment(rows,'demo','Instagram',null,true,[],true).status,'vote_count:2');
+ assert.equal(matchComment(rows,'demo','Instagram').status,'uncertain');
 });

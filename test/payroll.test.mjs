@@ -15,7 +15,7 @@ test('IST month boundary, grace period and late credits across a year',()=>{
  assert.equal(workMonth('2026-11-30 10:20:00','2027-01-01'),'2027-01');
 });
 
-test('archived assistance, saved accounts, partial failures, exports and history',async t=>{
+test('archived assistance, UPI and cash preferences, partial failures, exports and history',async t=>{
  const {db,api,today,close}=await studio();
  t.after(close);
  async function call(id,path,data,status=200){
@@ -26,36 +26,44 @@ test('archived assistance, saved accounts, partial failures, exports and history
  }
  db.exec(`INSERT INTO salary_months VALUES(2,'2024-01',1,250),(2,'2024-02',2,500),(3,'2024-02',1,325);
  UPDATE users SET active=0,archived_at='2024-04-01' WHERE id=3;`);
- const bank={month:'2024-01',bank:'HDFC Bank',holder:'Test',accountNumber:'001234567890',ifsc:'HDFC0000001',branch:'Demo'};
- await call(2,'claimSalary',{...bank,month:today.slice(0,7)},409);
- await call(2,'claimSalary',{...bank,expectedPaise:251},409);
+ const cash={month:'2024-01',preference:'Cash'};
+ await call(2,'claimSalary',{...cash,month:today.slice(0,7)},409);
+ await call(2,'claimSalary',{...cash,expectedPaise:251},409);
  assert.equal((await call(1,'state')).claimsPaused,false);
  await call(2,'setSalaryClaims',{mode:'off'},403);
  await call(1,'setSalaryClaims',{mode:'off'});
  assert.equal((await call(2,'state')).claimsPaused,true);
- await call(2,'claimSalary',bank,409);
- await call(1,'salaryReminder',{member:2,month:bank.month},409);
+ await call(2,'claimSalary',cash,409);
+ await call(1,'salaryReminder',{member:2,month:cash.month},409);
  await call(1,'setSalaryClaims',{mode:'on'});
- await call(2,'claimSalary',{...bank,month:today.slice(0,7)},409);
- await call(2,'claimSalary',bank);
+ await call(2,'claimSalary',{...cash,month:today.slice(0,7)},409);
+ await call(2,'claimSalary',cash);
  const member=await call(2,'state');
- assert.equal(member.reuseBank.ending,'7890');
+ assert.equal(member.claims[0].preference,'Cash');
  assert.equal(member.payroll,undefined);
- assert.ok(!JSON.stringify(member).includes(bank.accountNumber));
- const reuse=member.reuseBank.id;
- await call(2,'claimSalary',{month:'2024-02',reuse:'wrong'},409);
+ await call(2,'claimSalary',{month:'2024-02',bank:'legacy'},400);
+ await call(2,'claimSalary',{month:'2024-02',preference:'UPI'},400);
+ const {default:sharp}=await import('sharp');
+ const qr='data:image/jpeg;base64,'+(await sharp({create:{width:400,height:400,channels:3,background:'white'}}).jpeg().toBuffer()).toString('base64');
+ const upi={month:'2024-02',preference:'UPI',qr};
  await call(1,'salaryReminder',{member:2,month:'2024-02'});
  await call(1,'salaryReminder',{member:2,month:'2024-02'},409);
- await call(2,'claimSalary',{month:'2024-02',reuse});
- await call(2,'claimSalary',{month:'2024-02',reuse},409);
- await call(2,'archivedClaim',{...bank,member:3,month:'2024-02'},403);
- await call(1,'archivedClaim',{...bank,member:2,month:'2024-02'},409);
- await call(1,'archivedClaim',{...bank,member:3,month:'2024-02',accountNumber:'0000000123'});
+ await call(2,'claimSalary',{...upi,qr:'data:image/jpeg;base64,AAAA'},400);
+ await call(2,'claimSalary',upi);
+ await call(2,'claimSalary',upi,409);
+ await call(2,'archivedClaim',{...cash,member:3,month:'2024-02'},403);
+ await call(1,'archivedClaim',{...cash,member:2,month:'2024-02'},409);
+ await call(1,'archivedClaim',{...cash,member:3,month:'2024-02'});
  assert.equal(db.prepare('SELECT active FROM users WHERE id=3').get().active,0);
  const admin=await call(1,'state');
- assert.ok(!JSON.stringify(admin).includes(bank.accountNumber));
- const payments=admin.payroll.filter(r=>r.month==='2024-02').map(r=>({id:r.claim_id,paise:r.paise,reference:'UTR-'+r.member,date:today,method:'Bank transfer'}));
+ assert.ok(!JSON.stringify(admin).includes('data:image'));
+ const qrPath='salary-qr?id='+admin.claims.find(c=>c.preference==='UPI').id;
+ await call(2,qrPath,undefined,403);
+ assert.match((await call(1,qrPath)).qr,/^data:image/);
+ const payments=admin.payroll.filter(r=>r.month==='2024-02').map(r=>({id:r.claim_id,paise:r.paise,reference:'UTR-'+r.member,date:today,method:r.member===2?'UPI':'Cash'}));
  assert.equal(payments.length,2);
+ await call(1,'markSalaryPaid',{payments:payments.map(p=>({...p,method:'Cash'}))},409);
+ assert.match((await call(1,qrPath)).qr,/^data:image/);
  const path='salary-sheet?pending=1&month=2024-02';
  await call(2,path,undefined,403);
  async function sheet(){
@@ -65,11 +73,12 @@ test('archived assistance, saved accounts, partial failures, exports and history
  }
  const pending=await sheet();
  assert.equal(pending.rowCount,3);
- assert.ok(pending.getColumn(10).values.includes(bank.accountNumber));
+ assert.ok(pending.getColumn(16).values.includes('UPI'));
  await call(1,'markSalaryPaid',{payments:payments.map(p=>({...p,reference:'DUPL'}))},409);
  assert.equal(db.prepare('SELECT COUNT(*) n FROM salary_payments').get().n,0);
  await call(1,'markSalaryPaid',{payments:[{...payments[0],date:'2000-01-01'}]},400);
  await call(1,'markSalaryPaid',{payments});
+ await call(1,qrPath,undefined,404);
  assert.equal((await sheet()).rowCount,1);
  const paid=(await call(2,'state')).claims.find(c=>c.months.includes('2024-02'));
  assert.equal(paid.reference,'UTR-2');

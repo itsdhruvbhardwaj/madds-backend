@@ -27,7 +27,7 @@ test('owner grants, updates and revokes live Google sessions',async t=>{
  assert.equal(overview.user.owner,false);
  assert.deepEqual(overview.members,[]);
  assert.equal(overview.payroll,undefined);
- for(const path of ['admin-directory','finance','salary-sheet','notifications','team-mail','engagement-evidence','profile','member-report','project-report'])await call('delegate',path,undefined,403);
+ for(const path of ['admin-directory','finance','salary-sheet','salary-qr','notifications','team-mail','engagement-evidence','profile','member-report','project-report'])await call('delegate',path,undefined,403);
  await grant('edit',['Team']);
  await call('delegate','teamGroup',{name:'Test group',members:[2]});
  await call('delegate','review',{submission:1},403);

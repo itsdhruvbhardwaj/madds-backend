@@ -1,5 +1,9 @@
 import {fail,field} from '../shared/http.mjs';
 
+export const preferenceSchema=`CREATE TABLE IF NOT EXISTS salary_preferences(
+ claim_id TEXT PRIMARY KEY REFERENCES salary_claims(claim_id) ON DELETE CASCADE,
+ preference TEXT NOT NULL CHECK(preference IN ('UPI','Cash')),qr TEXT)`;
+
 export const paymentSchema=`CREATE TABLE IF NOT EXISTS salary_payments(
  claim_id TEXT PRIMARY KEY REFERENCES salary_claims(claim_id),
  paid_on TEXT NOT NULL,method TEXT NOT NULL,reference TEXT NOT NULL UNIQUE,
@@ -57,6 +61,8 @@ export async function recordPayments(db,notices,admin,items,today){
    FROM salary_claims c JOIN salary_claim_months m ON m.claim_id=c.claim_id
    WHERE c.claim_id=? GROUP BY c.member,c.claimed_on,c.status`,id);
   if(!Number.isSafeInteger(item.paise)||item.paise<1||!claim||claim.status!=='In progress'||Number(claim.total)!==item.paise)fail('Claim unavailable or amount changed. Refresh payroll.',409);
+  const preference=await db.get('SELECT preference FROM salary_preferences WHERE claim_id=?',id);
+  if(preference&&preference.preference!==item.method)fail('Payment method must match the claim preference.',409);
   const date=item.date;
   if(typeof date!=='string'||!/^\d{4}-\d\d-\d\d$/.test(date)||!Number.isFinite(Date.parse(date))||
    new Date(date).toISOString().slice(0,10)!==date||date<claim.claimed_on||date>today)fail('Choose a payment date from the claim date through today.');
@@ -65,6 +71,7 @@ export async function recordPayments(db,notices,admin,items,today){
   if(!receipt.changes)fail('Payment or reference already recorded.',409);
   const updated=await db.run("UPDATE salary_claims SET status='Paid' WHERE claim_id=? AND status='In progress'",id);
   if(!updated.changes)fail('Claim already settled.',409);
+  await db.run('UPDATE salary_preferences SET qr=NULL WHERE claim_id=?',id);
   await notices.enqueue(claim.member,'salary','Salary paid','Your payment was recorded. See Salary for the transaction reference.',{destination:'salary'});
  }
 }
